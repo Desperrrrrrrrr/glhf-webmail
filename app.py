@@ -12,6 +12,9 @@ import email
 import email.header
 import hashlib
 import hmac
+import html as htmllib
+import ipaddress
+import socket
 import json
 import mimetypes
 import os
@@ -26,7 +29,7 @@ from email import policy
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -491,7 +494,108 @@ def clean_html(src, cids, allow_images):
     if not allow_images:
         out = re.sub(r'(<img\b[^>]*?)\ssrc="(https?:[^"]*)"', r'\1 data-off="1"', out, flags=re.I)
         out = re.sub(r'url\s*\([^)]*\)', 'none', out, flags=re.I)
+    else:
+        out = re.sub(r'(<img\b[^>]*?\ssrc=")(https?:[^"]*)(")',
+                     lambda m: m.group(1) + htmllib.escape(img_link(htmllib.unescape(m.group(2)))) + m.group(3), out, flags=re.I)
+
+        def css(m):
+            u = htmllib.unescape(m.group(1)).strip().strip('\'"').strip()
+            if u.startswith('//'):
+                u = 'https:' + u
+            if not re.match(r'https?://', u, flags=re.I):
+                return m.group(0) if u.lower().startswith('data:image/') else 'none'
+            return "url('%s')" % htmllib.escape(img_link(u))
+        out = re.sub(r'url\s*\(([^)]*)\)', css, out, flags=re.I)
     return out, has_ext
+
+
+# ---------- картинки из интернета ----------
+# Браузер не ходит за картинками письма сам: их скачивает сервер и отдаёт со своего адреса.
+# Отправитель не видит адрес и браузер читателя, а картинки по http не режутся на странице https.
+IMG_MAX = 8 * 1024 * 1024
+IMG_TYPES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/avif'}
+IMG_SEM = asyncio.Semaphore(12)
+
+
+def img_sig(url: str) -> str:
+    return sign('img:' + url)[:32]
+
+
+def img_link(url: str) -> str:
+    return '%s/api/img?u=%s&k=%s' % (BASE, quote(url, safe=''), img_sig(url))
+
+
+def public_ip(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr.split('%')[0])
+    except ValueError:
+        return False
+    if getattr(ip, 'ipv4_mapped', None):
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+class PublicResolver(aiohttp.abc.AbstractResolver):
+    """Отдаёт только адреса из интернета: к себе, в локальную сеть и на служебные адреса сервер не пойдёт."""
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM, family=family)
+        out = []
+        for fam, _, proto, _, sa in infos:
+            if public_ip(sa[0]):
+                out.append({'hostname': host, 'host': sa[0], 'port': sa[1], 'family': fam, 'proto': proto,
+                            'flags': socket.AI_NUMERICHOST})
+        if not out:
+            raise OSError('адрес вне интернета')
+        return out
+
+    async def close(self):
+        pass
+
+
+def img_url_ok(url: str) -> bool:
+    try:
+        u = urlsplit(url)
+        host = u.hostname or ''
+        port = u.port
+    except ValueError:
+        return False
+    if u.scheme not in ('http', 'https') or not host or u.username or u.password:
+        return False
+    if port not in (None, 80, 443, 8080, 8443):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return True                     # имя - проверит PublicResolver при соединении
+    return public_ip(host)
+
+
+async def img_fetch(url: str):
+    conn = aiohttp.TCPConnector(resolver=PublicResolver(), use_dns_cache=False, limit=4)
+    async with aiohttp.ClientSession(connector=conn, timeout=aiohttp.ClientTimeout(total=15, connect=6), trust_env=False,
+                                     cookie_jar=aiohttp.DummyCookieJar()) as cs:
+        for _ in range(4):
+            if not img_url_ok(url):
+                return None
+            async with cs.get(url, allow_redirects=False, max_field_size=16384, headers={
+                    'User-Agent': 'Mozilla/5.0 (compatible; mail image fetcher)', 'Accept': 'image/*'}) as r:
+                if r.status in (301, 302, 303, 307, 308):
+                    loc = r.headers.get('Location', '')
+                    if not loc:
+                        return None
+                    url = urljoin(url, loc)
+                    continue
+                ctype = (r.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+                if r.status != 200 or ctype not in IMG_TYPES:
+                    return None
+                data = bytearray()
+                async for chunk in r.content.iter_chunked(65536):
+                    data += chunk
+                    if len(data) > IMG_MAX:
+                        return None
+                return ctype, bytes(data)
+    return None
 
 
 def body_text(part):
@@ -1076,6 +1180,24 @@ async def message(request):
     return web.json_response(await io(s, lambda c: read_message(c, s, folder, uid, img)))
 
 
+@routes.get(BASE + '/api/img')
+async def img(request):
+    need(request)
+    url, key = request.query.get('u', ''), request.query.get('k', '')
+    if not url or len(url) > 4000 or not hmac.compare_digest(key, img_sig(url)):
+        raise web.HTTPForbidden()
+    try:
+        async with IMG_SEM:
+            got = await img_fetch(url)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+        got = None
+    if not got:
+        raise web.HTTPNotFound()
+    return web.Response(body=got[1], headers={
+        'Content-Type': got[0], 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'", 'Cache-Control': 'private, max-age=86400'})
+
+
 @routes.get(BASE + '/api/att')
 async def att(request):
     s = need(request)
@@ -1383,7 +1505,7 @@ async def draft(request):
 
 
 # ---------- страница и статика ----------
-CSP = ("default-src 'self'; img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline'; font-src 'self'; "
+CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; "
        "script-src 'self'; frame-src 'self' about:; object-src 'none'; base-uri 'none'; form-action 'self'; "
        "frame-ancestors 'none'")
 
