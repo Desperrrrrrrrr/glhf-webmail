@@ -1315,10 +1315,29 @@ async def send(request):
             return {'error': 'Не удалось отправить: ' + str(e)[:200]}
         del m['Bcc']
         warn = None
-        try:
-            c.append(role_folder(c, s, 'sent'), m.as_bytes(), flags=[b'\\Seen'])
-        except Exception:
-            warn = 'Письмо ушло, но копию в «Отправленные» положить не удалось'
+        copy = m.as_bytes()
+        for attempt in (0, 1):      # письмо уже ушло: при сбое копию кладём ещё раз через новое соединение
+            try:
+                sent = role_folder(c, s, 'sent')
+                mid = str(m['Message-ID'] or '').strip()
+                dup = False
+                if attempt and mid:     # первая попытка могла дойти, а оборваться уже на ответе сервера
+                    c.select_folder(sent, readonly=True)
+                    dup = bool(c.search(['HEADER', 'Message-ID', mid]))
+                if not dup:
+                    c.append(sent, copy, flags=[b'\\Seen'])
+                warn = None
+                break
+            except Exception as e:
+                print('ERR sent copy', attempt, type(e).__name__, str(e)[:300], flush=True)
+                warn = 'Письмо ушло, но копию в «Отправленные» положить не удалось'
+                try:
+                    s.close()
+                    s.roles = {}
+                    c = s.connect()
+                except Exception as e2:
+                    print('ERR sent copy reconnect', type(e2).__name__, str(e2)[:200], flush=True)
+                    break
         if f.get('reply_uid'):
             try:
                 c.select_folder(f.get('reply_folder') or 'INBOX')
