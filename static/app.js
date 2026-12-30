@@ -24,7 +24,7 @@ async function api(path, opt = {}) {
   try { r = await fetch('api/' + path, o); } catch (e) { throw new Error('Нет связи с сервером'); }
   let d = {};
   try { d = await r.json(); } catch (e) {}
-  if (r.status === 401 && !opt.auth) { S.user = null; boot(); throw new Error('Нужно войти заново'); }
+  if (r.status === 401 && !opt.auth) { const kept = S.flush && S.flush(); S.flush = null; S.user = null; closeLayer(); boot(); throw new Error(kept ? 'Нужно войти заново. Письмо сохранено и откроется после входа' : 'Нужно войти заново'); }
   if (r.status === 413) throw new Error('Файлы слишком большие (вместе до 18 МБ)');
   if (!r.ok) throw new Error(d.error || 'Ошибка ' + r.status);
   return d;
@@ -422,13 +422,15 @@ async function openMessage(uid, images) {
   }
   const qr = $('#qr');
   if (qr) {
-    qr.addEventListener('input', () => { qr.style.height = '38px'; qr.style.height = Math.min(180, qr.scrollHeight) + 'px'; });
+    const qk = 'glhf-mail-quick:' + S.user + ':' + m.folder + ':' + uid, grow = () => { qr.style.height = '38px'; qr.style.height = Math.min(180, qr.scrollHeight) + 'px'; };
+    const was = LS.get(qk); if (was) { qr.value = was; grow(); }
+    qr.addEventListener('input', () => { grow(); qr.value.trim() ? LS.set(qk, qr.value) : LS.del(qk); });
     qr.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('#qs').click(); });
     $('#qs').onclick = async () => {
       const text = qr.value.trim(); if (!text) return qr.focus();
       const d = draftFrom('reply', m); d.text = text + sign() + d.quote;
       $('#qs').disabled = true;
-      try { await sendMail(d, []); qr.value = ''; qr.style.height = '38px'; toast('Ответ отправлен'); patch([uid], {answered: true}); }
+      try { await sendMail(d, []); qr.value = ''; LS.del(qk); qr.style.height = '38px'; toast('Ответ отправлен'); patch([uid], {answered: true}); }
       catch (e) { toast(e.message, true); }
       $('#qs').disabled = false;
     };
@@ -478,6 +480,20 @@ async function sendMail(d, files) {
   loadFolders().catch(() => {});
   if (['sent', 'drafts'].includes(curFolder().role)) loadList(false, true);
   return r;
+}
+/* ---------- недописанное письмо хранится в браузере, пока не отправлено или не убрано в черновики ---------- */
+const draftKey = () => 'glhf-mail-draft:' + (S.user || '');
+const LS = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+};
+function restoreDraft() {
+  const v = LS.get(draftKey());
+  if (!v || layer.firstChild) return;
+  if (Date.now() - (v.ts || 0) > 30 * 86400e3) return LS.del(draftKey());
+  compose({mode: 'local', src: v});
+  toast('Открыл письмо, которое вы не дописали' + (v.files ? '. Файлы нужно прикрепить заново' : ''));
 }
 /* ---------- подсказка адресов ---------- */
 let CT = null;
@@ -530,10 +546,13 @@ function suggest(inp, host) {
   return hide;
 }
 function compose({mode, src}) {
-  const d = mode ? draftFrom(mode, src) : {to: '', cc: '', bcc: '', subject: '', text: '', quote: '', fwd: []};
-  if (mode !== 'draft') d.text = sign() + (d.quote || '');
-  let files = [], sent = false, dirty = false;
-  const dl = dialog(`<div class="dh">${mode === 'fwd' ? 'Пересылка' : mode === 'draft' ? 'Черновик' : mode ? 'Ответ' : 'Новое письмо'}<div class="sp"></div><button class="ib" data-a="close" title="Закрыть">${ico('x')}</button></div>
+  const local = mode === 'local';
+  const d = local ? {to: '', cc: '', bcc: '', subject: '', text: '', quote: '', ...src, fwd: src.fwd || []} : mode ? draftFrom(mode, src) : {to: '', cc: '', bcc: '', subject: '', text: '', quote: '', fwd: []};
+  if (mode !== 'draft' && !local) d.text = sign() + (d.quote || '');
+  if (!local) d.kind = mode || '';
+  let files = [], sent = false, dirty = local, over = false, lt = 0;
+  const lkey = draftKey();
+  const dl = dialog(`<div class="dh">${d.kind === 'fwd' ? 'Пересылка' : d.kind === 'draft' ? 'Черновик' : d.kind ? 'Ответ' : 'Новое письмо'}<div class="sp"></div><button class="ib" data-a="close" title="Закрыть">${ico('x')}</button></div>
    <div class="db scroll">
     <div class="row"><label>Кому</label><input id="c-to" autocomplete="off" spellcheck="false" inputmode="email"><button class="lnk" id="c-more" type="button">Копия</button></div>
     <div class="row" id="r-cc" hidden><label>Копия</label><input id="c-cc" autocomplete="off" spellcheck="false"></div>
@@ -549,7 +568,17 @@ function compose({mode, src}) {
   g('c-to').value = d.to; g('c-cc').value = d.cc; g('c-bcc').value = d.bcc; g('c-sub').value = d.subject; g('c-text').value = d.text;
   if (d.cc || d.bcc) { g('r-cc').hidden = g('r-bcc').hidden = false; g('c-more').hidden = true; }
   g('c-more').onclick = () => { g('r-cc').hidden = g('r-bcc').hidden = false; g('c-more').hidden = true; g('c-cc').focus(); };
-  dl.addEventListener('input', () => dirty = true);
+  const keepNow = () => {
+    clearTimeout(lt);
+    if (over || !dirty || !dl.isConnected) return false;
+    const c = collect();
+    if (!(c.to || c.subject || c.text.replace(sign(), '').trim() || files.length || c.fwd.length)) { LS.del(lkey); return false; }
+    return LS.set(lkey, {...c, quote: '', files: files.length, ts: Date.now()});
+  };
+  const keep = () => { clearTimeout(lt); lt = setTimeout(keepNow, 400); };
+  const forget = () => { over = true; clearTimeout(lt); LS.del(lkey); if (S.flush === keepNow) S.flush = null; };
+  S.flush = keepNow;
+  dl.addEventListener('input', () => { dirty = true; keep(); });
   loadContacts();
   const hides = ['c-to', 'c-cc', 'c-bcc'].map(id => suggest(g(id), dl.parentNode));
   $('.db', dl).addEventListener('scroll', () => hides.forEach(h => h()));
@@ -560,7 +589,7 @@ function compose({mode, src}) {
   const addFiles = list => {
     for (const f of list) files.push(f);
     if (files.reduce((s, f) => s + f.size, 0) > 18 * 1048576) { toast('Файлы вместе больше 18 МБ - часть придётся убрать', true); }
-    dirty = true; drawAtt();
+    dirty = true; drawAtt(); keep();
   };
   g('c-file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
   dl.addEventListener('dragover', e => e.preventDefault());
@@ -576,13 +605,17 @@ function compose({mode, src}) {
       if (r.uid && r.attachments) { d.fwd = r.attachments; d.fwd_uid = r.uid; d.fwd_folder = r.folder; files = []; drawAtt(); }
       if (!quiet) toast(files.length || d.fwd.length ? 'Черновик сохранён вместе с файлами' : 'Сохранено в черновиках');
       loadFolders().catch(() => {}); if (curFolder().role === 'drafts') loadList(false, true);
-    } catch (e) { toast(e.message, true); }
+      if (dl.isConnected) { dirty = true; keepNow(); }
+      return true;
+    } catch (e) { toast(e.message, true); return false; }
   };
   const close = async () => {
     const c = collect();
     const has = dirty && (c.to || c.subject || c.text.replace(sign(), '').trim() || files.length);
+    if (sent || !has) { forget(); return closeLayer(); }
+    keepNow(); over = true; if (S.flush === keepNow) S.flush = null;
     closeLayer();
-    if (!sent && has) { await saveDraft(true); toast('Письмо сохранено в черновиках'); }
+    if (await saveDraft(true)) { LS.del(lkey); toast('Письмо сохранено в черновиках'); }   // не вышло - копия в браузере остаётся
   };
   dl.parentNode.addEventListener('pointerdown', e => { if (e.target === dl.parentNode) close(); });
   dl.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('[data-a=send]', dl).click(); });
@@ -594,7 +627,7 @@ function compose({mode, src}) {
     if (a === 'save') return saveDraft();
     if (a === 'drop') {
       if (d.draft_uid) { try { await api('delete', {body: {folder: (byRole('drafts') || {name: 'Drafts'}).name, uids: [d.draft_uid]}}); } catch (e) {} if (curFolder().role === 'drafts') dropFromList([d.draft_uid]); loadFolders().catch(() => {}); }
-      sent = true; return closeLayer();
+      sent = true; forget(); return closeLayer();
     }
     if (a === 'send') {
       const c = collect();
@@ -602,9 +635,9 @@ function compose({mode, src}) {
       if (!c.subject.trim() && !(await confirmKeep('Отправить письмо без темы?'))) return;
       const old = b.innerHTML; b.disabled = true; b.innerHTML = '<div class="spin"></div>Отправляю…';
       try {
-        await sendMail(c, files); sent = true; CT = null; closeLayer(); toast('Письмо отправлено');
-        if (mode === 'draft' && curFolder().role === 'drafts') dropFromList([src.uid]);
-        if (src && (mode === 'reply' || mode === 'replyall')) patch([src.uid], {answered: true});
+        await sendMail(c, files); sent = true; CT = null; forget(); closeLayer(); toast('Письмо отправлено');
+        if (d.kind === 'draft' && d.draft_uid && curFolder().role === 'drafts') dropFromList([d.draft_uid]);
+        if (d.reply_uid && (d.kind === 'reply' || d.kind === 'replyall')) patch([d.reply_uid], {answered: true});
       } catch (err) { toast(err.message, true); b.disabled = false; b.innerHTML = old; }
     }
   });
@@ -657,6 +690,7 @@ async function boot() {
   shell();
   try { await loadFolders(); } catch (e) { toast(e.message, true); }
   loadList();
+  restoreDraft();
 }
 try { setTheme(localStorage.getItem('glhf-mail-theme') || 'glhf-dark'); } catch (e) {}
 document.addEventListener('keydown', e => {

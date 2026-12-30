@@ -33,6 +33,10 @@ from aiohttp import web
 from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientError, LoginError
 import nh3
+try:
+    from cryptography.fernet import Fernet
+except ImportError:                     # без пакета вход просто не переживает перезапуск
+    Fernet = None
 
 try:                                  # хэш пароля при регистрации (SHA512-CRYPT, как в dovecot)
     import crypt                      # есть в Python до 3.12 включительно
@@ -157,7 +161,7 @@ class Sess:
         self.user, self.pw = user, pw
         self.conn = None
         self.lock = threading.Lock()
-        self.last = time.time()
+        self.last = self.saved = time.time()
         self.cache = {}          # (folder, критерии) -> (время, uids)
         self.raw = {}            # (folder, uid) -> письмо целиком (последние несколько)
         self.preview = True
@@ -196,17 +200,79 @@ class Sess:
 
 
 SESS = {}
+# Чтобы вход не слетал при перезапуске программы, сессия лежит ещё и на диске в зашифрованном виде.
+# Ключ шифра получается из cookie браузера и MAILUI_SECRET: по одному файлу с диска пароль не восстановить.
+KEEP = bool(Fernet) and env('KEEP_LOGIN', '1') != '0'
+SESS_DIR = DATA / 'sessions'
+
+
+def sess_file(sid):
+    return SESS_DIR / hashlib.sha256(b'file:' + sid.encode()).hexdigest()[:40]
+
+
+def sess_box(sid):
+    return Fernet(base64.urlsafe_b64encode(hmac.new(SECRET, b'sess-key:' + sid.encode(), hashlib.sha256).digest()))
+
+
+def sess_store(sid, s):
+    if not KEEP:
+        return
+    try:
+        SESS_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(SESS_DIR, 0o700)
+        p = sess_file(sid)
+        tmp = p.with_suffix('.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(sess_box(sid).encrypt(json.dumps({'u': s.user, 'p': s.pw}).encode()))
+        tmp.replace(p)
+    except Exception as e:
+        print('ERR sess_store', type(e).__name__, str(e)[:200], flush=True)
+
+
+def sess_drop(sid):
+    if sid:
+        try:
+            sess_file(sid).unlink()
+        except OSError:
+            pass
+
+
+def sess_restore(sid):
+    if not KEEP or not re.fullmatch(r'[A-Za-z0-9_-]{20,100}', sid or ''):
+        return None
+    p = sess_file(sid)
+    try:
+        mt = p.stat().st_mtime
+        if time.time() - mt > SESS_IDLE:
+            p.unlink()
+            return None
+        d = json.loads(sess_box(sid).decrypt(p.read_bytes()))
+        s = Sess(d['u'], d['p'])
+        s.last = s.saved = mt
+        return SESS.setdefault(sid, s)
+    except Exception:
+        return None
 
 
 def get_sess(request):
-    s = SESS.get(request.cookies.get('ms', ''))
+    sid = request.cookies.get('ms', '')
+    s = SESS.get(sid) or sess_restore(sid)
     if not s:
         return None
-    if time.time() - s.last > SESS_IDLE:
+    now = time.time()
+    if now - s.last > SESS_IDLE:
         s.close()
-        SESS.pop(request.cookies.get('ms', ''), None)
+        SESS.pop(sid, None)
+        sess_drop(sid)
         return None
-    s.last = time.time()
+    s.last = now
+    if KEEP and now - s.saved > 3600:   # отметка "недавно заходил" для срока жизни файла
+        s.saved = now
+        try:
+            os.utime(sess_file(sid))
+        except OSError:
+            sess_store(sid, s)
     return s
 
 
@@ -698,6 +764,7 @@ async def login(request):
         return jerr(502, 'Почтовый сервер не отвечает, попробуйте ещё раз')
     sid = secrets.token_urlsafe(32)
     SESS[sid] = s
+    sess_store(sid, s)
     r = web.json_response({'ok': True, 'user': user, 'prefs': load_prefs(user)})
     r.set_cookie('ms', sid, max_age=SESS_IDLE if body.get('remember', True) else None, path=CPATH, httponly=True,
                  secure=True, samesite='Strict')
@@ -964,6 +1031,7 @@ async def register(request):
     if logged:
         sid = secrets.token_urlsafe(32)
         SESS[sid] = s
+        sess_store(sid, s)
         r.set_cookie('ms', sid, max_age=SESS_IDLE, path=CPATH, httponly=True, secure=True, samesite='Strict')
     return r
 
@@ -973,6 +1041,7 @@ async def logout(request):
     s = SESS.pop(request.cookies.get('ms', ''), None)
     if s:
         s.close()
+    sess_drop(request.cookies.get('ms', ''))
     r = web.json_response({'ok': True})
     r.del_cookie('ms', path=CPATH)
     return r
@@ -1347,7 +1416,12 @@ async def guard(request, handler):
         resp = await handler(request)
     except web.HTTPException:
         raise
-    except LoginError:
+    except LoginError:                  # пароль ящика сменили - сохранённый вход больше не годится
+        sid = request.cookies.get('ms', '')
+        s = SESS.pop(sid, None)
+        if s:
+            s.close()
+        sess_drop(sid)
         return jerr(401, 'login')
     except Exception as e:
         print('ERR', p, type(e).__name__, str(e)[:300], flush=True)
@@ -1366,11 +1440,18 @@ async def sweeper(app):
                 if now - s.last > SESS_IDLE:
                     s.close()
                     SESS.pop(sid, None)
+                    sess_drop(sid)
                 elif now - s.last > 900 and s.lock.acquire(blocking=False):
                     try:
                         s.close()          # простаивающее соединение с почтовым сервером закрываем
                     finally:
                         s.lock.release()
+            try:
+                for f in SESS_DIR.iterdir():
+                    if now - f.stat().st_mtime > SESS_IDLE:
+                        f.unlink()
+            except OSError:
+                pass
     t = asyncio.create_task(loop())
     yield
     t.cancel()
