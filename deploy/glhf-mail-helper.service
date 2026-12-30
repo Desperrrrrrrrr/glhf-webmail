@@ -1,0 +1,21 @@
+[Unit]
+Description=glhf-mail helper: creates mailboxes for invite links
+After=network.target
+Before=glhf-mail.service
+
+[Service]
+User=root
+EnvironmentFile=/etc/glhf-mail/helper.env
+ExecStart=/usr/bin/python3 /opt/glhf-mail/helper/mailbox_helper.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# куда программе можно писать: настройки dovecot и postfix. Если HELPER_AFTER создаёт папку писем, добавьте её сюда
+ReadWritePaths=/etc/dovecot /etc/postfix /run
+MemoryMax=100M
+
+[Install]
+WantedBy=multi-user.target

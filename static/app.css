@@ -197,3 +197,24 @@ button.deep:hover{background:var(--chip);color:var(--text);border-color:transpar
 @media(max-width:760px){.dlg.full .db{flex:1}.dlg.full .ctext{flex:1;min-height:160px}}
 /* подсказки полосы папок должны быть поверх окна писем */
 .rail{position:relative;z-index:5}
+/* ---------- страница администратора ---------- */
+.adm-page{overflow:auto}.adm-page #root{min-height:100%}
+.adm{max-width:980px;margin:0 auto;padding:18px 18px 40px}
+.adm-top{display:flex;align-items:center;gap:8px;margin-bottom:18px}.adm-top span{color:var(--muted);font-size:13.5px}.adm-top .sp{flex:1}
+.adm-top a.btn,.alt a.lnk{text-decoration:none}
+.adm-box{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-xl);padding:20px 22px;margin-bottom:16px;box-shadow:var(--sh)}
+.adm-box h2{font-size:16px;margin:0 0 6px}.adm-box p{color:var(--muted);margin:0 0 16px;font-size:13.5px;line-height:1.5}.adm-box p.none{margin:8px 0 0}
+.adm-row{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}.adm-row .fld{flex:1 1 220px;margin:0}.adm-row .fld.sm{flex:0 0 130px}
+.adm-row .btn{height:44px;flex:none}select.inp{appearance:none;cursor:pointer;color:var(--text)}select.inp option{background:var(--bg,#14161f);color:var(--text)}
+.adm-new{margin-top:16px;padding:14px;border-radius:var(--r-md);background:var(--chip);border:1px solid var(--line)}
+.adm-new span{display:block;font-size:13.5px;margin-bottom:10px}
+.adm-link{display:flex;gap:8px}.adm-link .inp{font-size:13px;min-width:0}.adm-link .btn{height:44px;flex:none}
+.adm-warn{background:rgba(255,160,60,.12);border:1px solid rgba(255,160,60,.4);border-radius:var(--r-md);padding:12px 14px;margin-bottom:16px;font-size:13.5px;line-height:1.5}
+.adm-tbl{overflow-x:auto;margin-top:10px}.adm-tbl table{width:100%;border-collapse:collapse;font-size:13.5px}
+.adm-tbl th{text-align:left;font-weight:500;color:var(--muted);font-size:12.5px;padding:6px 10px 8px 0;white-space:nowrap}
+.adm-tbl td{padding:10px 10px 10px 0;border-top:1px solid var(--line);vertical-align:top;white-space:nowrap}.adm-tbl td:first-child{white-space:normal;min-width:160px}
+.adm-tbl td b{font-weight:600}.adm-tbl small{display:block;color:var(--muted);font-size:12.5px;margin-top:3px}
+.adm-tbl tr:not(.st-active) td:first-child b{opacity:.6}.adm-tbl .btn{height:30px;padding:0 10px;font-size:12.5px}
+.tag{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:500;background:var(--input);color:var(--muted)}
+.tag.active{background:rgba(52,195,143,.16);color:#34c38f}.tag.used{background:var(--chip);color:var(--chip-t)}
+@media(max-width:700px){.adm-top span{display:none}.adm{padding:12px 10px 30px}.adm-box{padding:16px 14px}.adm-row .fld,.adm-row .fld.sm{flex:1 1 100%}.adm-row .btn{width:100%;justify-content:center}.adm-link{flex-direction:column}}

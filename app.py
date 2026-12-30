@@ -62,10 +62,12 @@ SMTP_HOST, SMTP_PORT, SMTP_TLS = env('SMTP_HOST', '127.0.0.1'), int(env('SMTP_PO
 GATE_TTL = 30 * 86400
 SESS_IDLE = 7 * 86400
 MAX_SEND = int(env('MAX_SEND_MB', '18')) * 1024 * 1024
-# Регистрация ящиков - через ваш небольшой внутренний сервис (см. docs/REGISTRATION.md); пусто - регистрации нет
+# Страница администратора (ссылки-приглашения): хэш пароля; пусто - страницы нет
+ADMIN_HASH = env('ADMIN_HASH')
+ADMIN_TTL = 12 * 3600
+# Кто заводит ящик на почтовом сервере: служебная программа helper/mailbox_helper.py (см. docs/REGISTRATION.md)
 REG_API = env('REG_API').rstrip('/')
 REG_KEY = env('REG_KEY') or env('SITE_KEY')
-REG_PER_IP_DAY, REG_PER_DAY = int(env('REG_PER_IP_DAY', '3')), int(env('REG_PER_DAY', '30'))
 VERSION = str(int(max(f.stat().st_mtime for f in [HERE / 'app.py', *STATIC.glob('app.*')])))
 
 # Проверка сертификата почтового сервера: по умолчанию выключена только для соединения с этой же машиной
@@ -92,12 +94,16 @@ def gate_hash(pw: str, salt: bytes = None) -> str:
     return salt.hex() + '$' + h.hex()
 
 
-def gate_check(pw: str) -> bool:
+def pw_check(pw: str, hashed: str) -> bool:
     try:
-        salt, h = GATE_HASH.split('$')
-        return hmac.compare_digest(gate_hash(pw, bytes.fromhex(salt)), GATE_HASH)
+        salt, h = hashed.split('$')
+        return hmac.compare_digest(gate_hash(pw, bytes.fromhex(salt)), hashed)
     except Exception:
         return False
+
+
+def gate_check(pw: str) -> bool:
+    return pw_check(pw, GATE_HASH)
 
 
 def sign(val: str) -> str:
@@ -572,7 +578,7 @@ async def state(request):
         return web.json_response({'gate': False})
     s = get_sess(request)
     if not s:
-        return web.json_response({'gate': True, 'user': None, 'reg': await reg_open(), 'domain': DOMAIN})
+        return web.json_response({'gate': True, 'user': None, 'domain': DOMAIN})
     return web.json_response({'gate': True, 'user': s.user, 'prefs': load_prefs(s.user)})
 
 
@@ -623,19 +629,193 @@ async def login(request):
     return r
 
 
-# ---------- регистрация (включается переключателем в админке сайта) ----------
-REG_STATE = [0.0, False]
+# ---------- администратор ----------
+ADMIN_TAG = 'admin:' + hashlib.sha256(ADMIN_HASH.encode()).hexdigest()[:16] + ':'
+
+
+def admin_ok(request) -> bool:
+    if not ADMIN_HASH:
+        return False
+    try:
+        exp, sig = request.cookies.get('ma', '').split('.')
+        return int(exp) > time.time() and hmac.compare_digest(sig, sign(ADMIN_TAG + exp))
+    except Exception:
+        return False
+
+
+def need_admin(request):
+    if not admin_ok(request):
+        raise web.HTTPUnauthorized(text=json.dumps({'error': 'admin'}), content_type='application/json')
+
+
+def reg_ready() -> bool:
+    return bool(REG_API and REG_KEY and crypt)
+
+
+@routes.get(BASE + '/api/admin/state')
+async def admin_state(request):
+    return web.json_response({'enabled': bool(ADMIN_HASH), 'ok': admin_ok(request), 'ready': reg_ready(),
+                              'domain': DOMAIN})
+
+
+@routes.post(BASE + '/api/admin/login')
+async def admin_login(request):
+    ip = client_ip(request)
+    if not ADMIN_HASH:
+        return jerr(404, 'Страница администратора выключена')
+    if blocked(ip, 'admin'):
+        return jerr(429, 'Слишком много попыток. Подождите 15 минут.')
+    body = await request.json()
+    pw = str(body.get('password', ''))[:200]
+    ok = await asyncio.get_running_loop().run_in_executor(None, pw_check, pw, ADMIN_HASH)
+    if not ok:
+        fail(ip, 'admin')
+        await asyncio.sleep(0.6)
+        return jerr(403, 'Неверный пароль администратора')
+    exp = str(int(time.time()) + ADMIN_TTL)
+    r = web.json_response({'ok': True})
+    r.set_cookie('ma', exp + '.' + sign(ADMIN_TAG + exp), max_age=ADMIN_TTL, path=CPATH, httponly=True, secure=True,
+                 samesite='Strict')
+    return r
+
+
+@routes.post(BASE + '/api/admin/logout')
+async def admin_logout(request):
+    r = web.json_response({'ok': True})
+    r.del_cookie('ma', path=CPATH)
+    return r
+
+
+# ---------- ссылки-приглашения: по одной ссылке можно создать один ящик, пока она не истекла ----------
 REG_BUSY = {'admin', 'administrator', 'info', 'support', 'postmaster', 'abuse', 'root', 'no-reply', 'noreply',
             'mailer-daemon', 'hostmaster', 'webmaster', 'security', 'billing', 'sales', 'help', 'helpdesk', 'mail',
             'www', 'ftp', 'glhf', 'gl-hf', 'owner', 'office', 'director', 'bank', 'pay', 'payment', 'service',
             'system', 'robot', 'bot', 'null', 'test', 'vpn', 'api', 'moderator', 'staff', 'team', 'contact'}
+NAME_RE = r'[a-z0-9](?:[a-z0-9._-]{1,30}[a-z0-9])'
+INV_HOURS = (3, 24, 168)
+INV_KEEP = 30 * 86400           # сколько хранить в списке отработавшие ссылки
+INV_MAX_ACTIVE = 200
+INV_LOCK = asyncio.Lock()
 
 
-async def site_call(method, path, body=None):
-    if not REG_API or not REG_KEY or not crypt:
-        raise RuntimeError('registration is not configured')
+def name_ok(local: str) -> bool:
+    return bool(re.fullmatch(NAME_RE, local)) and not re.search(r'[._-]{2}', local)
+
+
+def inv_load():
+    try:
+        lst = json.loads((DATA / 'invites.json').read_text('utf-8'))
+    except Exception:
+        lst = []
+    now = time.time()
+    return [x for x in lst if now - max(x.get('exp', 0), x.get('used_at', 0), x.get('revoked', 0)) < INV_KEEP]
+
+
+def inv_save(lst):
+    tmp = DATA / 'invites.tmp'
+    tmp.write_text(json.dumps(lst, ensure_ascii=False), 'utf-8')
+    os.chmod(tmp, 0o600)
+    tmp.replace(DATA / 'invites.json')
+
+
+def inv_status(x, now=None) -> str:
+    if x.get('used_by'):
+        return 'used'
+    if x.get('revoked'):
+        return 'revoked'
+    return 'active' if x.get('exp', 0) > (now or time.time()) else 'expired'
+
+
+def inv_find(lst, token: str):
+    """В файле лежит только хэш ссылки: по самому файлу приглашение не восстановить."""
+    h = hashlib.sha256(token.encode()).hexdigest()
+    for x in lst:
+        if hmac.compare_digest(x.get('h', ''), h):
+            return x
+    return None
+
+
+def inv_public(x):
+    return {'id': x['h'][:16], 'note': x.get('note', ''), 'name': x.get('name', ''), 'created': x.get('created', 0),
+            'exp': x.get('exp', 0), 'status': inv_status(x), 'used_by': x.get('used_by', ''),
+            'used_at': x.get('used_at', 0)}
+
+
+@routes.get(BASE + '/api/admin/invites')
+async def admin_invites(request):
+    need_admin(request)
+    lst = sorted(inv_load(), key=lambda x: -x.get('created', 0))
+    return web.json_response({'items': [inv_public(x) for x in lst], 'ready': reg_ready(), 'domain': DOMAIN})
+
+
+@routes.post(BASE + '/api/admin/invite')
+async def admin_invite(request):
+    need_admin(request)
+    if not reg_ready():
+        return jerr(409, 'Создание ящиков не настроено: см. docs/REGISTRATION.md')
+    body = await request.json()
+    note = ' '.join(str(body.get('note', '')).split())[:80]
+    name = str(body.get('name', '')).strip().lower()
+    if name.endswith('@' + DOMAIN):
+        name = name[:-len(DOMAIN) - 1]
+    if name and not name_ok(name):
+        return jerr(400, 'Имя ящика: от 3 до 32 знаков, латинские буквы, цифры, точка, дефис')
+    try:
+        hours = int(body.get('hours', INV_HOURS[0]))
+    except Exception:
+        hours = 0
+    if hours not in INV_HOURS:
+        return jerr(400, 'Неверный срок действия')
+    token = secrets.token_urlsafe(24)
+    now = int(time.time())
+    async with INV_LOCK:
+        lst = inv_load()
+        if sum(1 for x in lst if inv_status(x) == 'active') >= INV_MAX_ACTIVE:
+            return jerr(409, 'Слишком много действующих ссылок, отзовите лишние')
+        x = {'h': hashlib.sha256(token.encode()).hexdigest(), 'note': note, 'name': name, 'created': now,
+             'exp': now + hours * 3600}
+        lst.append(x)
+        inv_save(lst)
+    print('INVITE new', x['h'][:16], name or '*', hours, flush=True)
+    return web.json_response({'ok': True, 'token': token, 'item': inv_public(x)})
+
+
+@routes.post(BASE + '/api/admin/revoke')
+async def admin_revoke(request):
+    need_admin(request)
+    body = await request.json()
+    iid = str(body.get('id', ''))
+    async with INV_LOCK:
+        lst = inv_load()
+        for x in lst:
+            if x['h'][:16] == iid and inv_status(x) == 'active':
+                x['revoked'] = int(time.time())
+                inv_save(lst)
+                return web.json_response({'ok': True})
+    return jerr(404, 'Ссылка уже не действует')
+
+
+GONE = 'Ссылка больше не действует. Попросите новую у администратора.'
+
+
+@routes.post(BASE + '/api/invite')
+async def invite_info(request):
+    """Открытие ссылки её не тратит: она гаснет только когда по ней создан ящик."""
+    ip = client_ip(request)
+    if blocked(ip, 'inv'):
+        return jerr(429, 'Слишком много попыток. Подождите 15 минут.')
+    body = await request.json()
+    x = inv_find(inv_load(), str(body.get('token', ''))[:100])
+    if not x or inv_status(x) != 'active':
+        fail(ip, 'inv')
+        return jerr(410, GONE)
+    return web.json_response({'ok': True, 'name': x.get('name', ''), 'domain': DOMAIN, 'exp': x['exp']})
+
+
+async def helper_create(local, hashed, ip):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as cs:
-        async with cs.request(method, REG_API + path, json=body, headers={'X-Internal-Key': REG_KEY}) as r:
+        async with cs.post(REG_API + '/register', json={'local': local, 'hash': hashed, 'ip': ip},
+                           headers={'X-Internal-Key': REG_KEY}) as r:
             try:
                 data = await r.json()
             except Exception:
@@ -643,90 +823,73 @@ async def site_call(method, path, body=None):
             return r.status, data
 
 
-async def reg_open(fresh=False):
-    if not fresh and time.time() - REG_STATE[0] < 15:
-        return REG_STATE[1]
-    try:
-        st, d = await site_call('GET', '/registration')
-        REG_STATE[1] = st == 200 and bool(d.get('open'))
-    except Exception:
-        REG_STATE[1] = False
-    REG_STATE[0] = time.time()
-    return REG_STATE[1]
-
-
-def reg_log():
-    try:
-        lst = json.loads((DATA / 'reg.json').read_text('utf-8'))
-    except Exception:
-        lst = []
-    now = time.time()
-    return [x for x in lst if now - x[0] < 86400]
-
-
-def reg_note(ip):
-    lst = reg_log() + [[time.time(), ip]]
-    tmp = DATA / 'reg.tmp'
-    tmp.write_text(json.dumps(lst), 'utf-8')
-    tmp.replace(DATA / 'reg.json')
-
-
 @routes.post(BASE + '/api/register')
 async def register(request):
     ip = client_ip(request)
-    if blocked(ip, 'reg'):
+    if blocked(ip, 'reg') or blocked(ip, 'inv'):
         return jerr(429, 'Слишком много попыток. Подождите 15 минут.')
-    if not await reg_open(fresh=True):
-        return jerr(403, 'Регистрация сейчас закрыта')
+    if not reg_ready():
+        return jerr(403, 'Создание ящиков не настроено')
     body = await request.json()
+    token = str(body.get('token', ''))[:100]
     local = str(body.get('name', '')).strip().lower()
     if local.endswith('@' + DOMAIN):
         local = local[:-len(DOMAIN) - 1]
     pw = str(body.get('password', ''))
-    if not re.fullmatch(r'[a-z0-9](?:[a-z0-9._-]{1,30}[a-z0-9])', local) or re.search(r'[._-]{2}', local):
-        return jerr(400, 'Имя: от 3 до 32 знаков - латинские буквы, цифры, точка, дефис', field='name')
-    if local in REG_BUSY:
-        return jerr(409, 'Это имя занято, попробуйте другое', field='name')
-    if not 8 <= len(pw) <= 128 or pw != pw.strip() or not pw.isprintable():
-        return jerr(400, 'Пароль: от 8 знаков, без пробелов по краям', field='password')
-    if pw.lower() in (local, local + '@' + DOMAIN) or len(set(pw)) < 4 or pw.isdigit() and len(pw) < 10:
-        return jerr(400, 'Пароль слишком простой', field='password')
-    log = reg_log()
-    if sum(1 for x in log if x[1] == ip) >= REG_PER_IP_DAY or len(log) >= REG_PER_DAY:
-        return jerr(429, 'На сегодня лимит новых ящиков исчерпан. Попробуйте завтра.')
-    fail(ip, 'reg')        # и удачные, и неудачные попытки считаем: не больше 8 за 15 минут
     loop = asyncio.get_running_loop()
-    hashed = '{SHA512-CRYPT}' + await loop.run_in_executor(None, lambda: crypt.crypt(pw, crypt.mksalt(crypt.METHOD_SHA512)))
-    try:
-        st, d = await site_call('POST', '/register', {'local': local, 'hash': hashed, 'ip': ip})
-    except Exception:
-        return jerr(502, 'Не получилось создать ящик, попробуйте ещё раз')
-    if st == 409:
-        return jerr(409, 'Это имя занято, попробуйте другое', field='name')
-    if st == 403:
-        return jerr(403, 'Регистрация сейчас закрыта')
-    if st != 200 or not d.get('ok'):
-        print('REG fail', st, str(d)[:200], flush=True)
-        return jerr(502, 'Не получилось создать ящик, попробуйте ещё раз')
-    reg_note(ip)
-    user = local + '@' + DOMAIN
-    print('REG ok', user, ip, flush=True)
+    async with INV_LOCK:                 # двое по одной ссылке одновременно: ящик достанется одному
+        lst = inv_load()
+        x = inv_find(lst, token)
+        if not x or inv_status(x) != 'active':
+            fail(ip, 'inv')
+            return jerr(410, GONE)
+        if x.get('name'):
+            local = x['name']            # имя задал администратор
+        elif not name_ok(local):
+            return jerr(400, 'Имя: от 3 до 32 знаков - латинские буквы, цифры, точка, дефис', field='name')
+        elif local in REG_BUSY:
+            return jerr(409, 'Это имя занято, попробуйте другое', field='name')
+        if not 8 <= len(pw) <= 128 or pw != pw.strip() or not pw.isprintable():
+            return jerr(400, 'Пароль: от 8 знаков, без пробелов по краям', field='password')
+        if pw.lower() in (local, local + '@' + DOMAIN) or len(set(pw)) < 4 or pw.isdigit() and len(pw) < 10:
+            return jerr(400, 'Пароль слишком простой', field='password')
+        fail(ip, 'reg')                  # и удачные, и неудачные попытки считаем: не больше 8 за 15 минут
+        hashed = '{SHA512-CRYPT}' + await loop.run_in_executor(
+            None, lambda: crypt.crypt(pw, crypt.mksalt(crypt.METHOD_SHA512)))
+        try:
+            st, d = await helper_create(local, hashed, ip)
+        except Exception as e:
+            print('REG helper error', type(e).__name__, str(e)[:200], flush=True)
+            return jerr(502, 'Не получилось создать ящик, попробуйте ещё раз')
+        if st == 409:
+            return jerr(409, 'Это имя занято' + ('. Попросите у администратора другую ссылку.' if x.get('name')
+                                                 else ', попробуйте другое'), field='name')
+        if st != 200 or not d.get('ok'):
+            print('REG fail', st, str(d)[:200], flush=True)
+            return jerr(502, 'Не получилось создать ящик, попробуйте ещё раз')
+        user = local + '@' + DOMAIN
+        x['used_by'], x['used_at'], x['ip'] = user, int(time.time()), ip
+        inv_save(lst)
+    print('REG ok', user, ip, x['h'][:16], flush=True)
     s = Sess(user, pw)
+    logged = False
     for attempt in range(3):          # почтовый сервер подхватывает новый ящик за секунду-другую
         try:
             await loop.run_in_executor(None, s.run, lambda c: c.noop())
+            logged = True
             break
         except Exception:
-            if attempt == 2:
-                return web.json_response({'ok': True, 'user': user, 'login': False})
             await asyncio.sleep(1.2)
     name = str(body.get('fullname', '')).strip()[:100]
     if name:
         save_prefs(user, {'name': name})
-    sid = secrets.token_urlsafe(32)
-    SESS[sid] = s
-    r = web.json_response({'ok': True, 'user': user, 'login': True})
-    r.set_cookie('ms', sid, max_age=SESS_IDLE, path=CPATH, httponly=True, secure=True, samesite='Strict')
+    r = web.json_response({'ok': True, 'user': user, 'login': logged})
+    if GATE_HASH:                     # приглашённый получает пропуск на этом устройстве, сам пароль доступа ему не нужен
+        r.set_cookie('mg', gate_cookie(), max_age=GATE_TTL, path=CPATH, httponly=True, secure=True, samesite='Strict')
+    if logged:
+        sid = secrets.token_urlsafe(32)
+        SESS[sid] = s
+        r.set_cookie('ms', sid, max_age=SESS_IDLE, path=CPATH, httponly=True, secure=True, samesite='Strict')
     return r
 
 
@@ -1029,9 +1192,9 @@ CSP = ("default-src 'self'; img-src 'self' data: https: http:; style-src 'self' 
        "frame-ancestors 'none'")
 
 
-async def index(request):
+async def page(request, name='index.html'):
     import html
-    page = (STATIC / 'index.html').read_text('utf-8').replace('{{V}}', VERSION) \
+    page = (STATIC / name).read_text('utf-8').replace('{{V}}', VERSION) \
         .replace('{{BRAND}}', html.escape(BRAND, quote=True)).replace('{{DOMAIN}}', html.escape(DOMAIN, quote=True))
     return web.Response(text=page, content_type='text/html', headers={
         'Cache-Control': 'no-store', 'Content-Security-Policy': CSP, 'X-Frame-Options': 'DENY',
@@ -1039,8 +1202,26 @@ async def index(request):
         'X-Robots-Tag': 'noindex, nofollow'})
 
 
+async def index(request):
+    return await page(request)
+
+
+async def admin_page(request):
+    if not ADMIN_HASH:
+        raise web.HTTPNotFound()
+    return await page(request, 'admin.html')
+
+
+async def admin_redirect(request):
+    raise web.HTTPFound(BASE + '/admin/')
+
+
 async def redirect(request):
     raise web.HTTPFound(BASE + '/')
+
+
+# без пароля доступа: сам пароль, состояние, приглашение (у него своя защита - ссылка) и страница администратора
+OPEN_API = {BASE + '/api/gate', BASE + '/api/state', BASE + '/api/invite', BASE + '/api/register'}
 
 
 @web.middleware
@@ -1052,7 +1233,7 @@ async def guard(request, handler):
             if request.headers.get('X-Requested-With') != 'glhf-mail' or (
                     origin and origin.split('://', 1)[-1] != request.host):
                 return jerr(403, 'Запрос отклонён')
-        if p not in (BASE + '/api/gate', BASE + '/api/state') and not gate_ok(request):
+        if p not in OPEN_API and not p.startswith(BASE + '/api/admin/') and not gate_ok(request):
             return jerr(401, 'gate')
     try:
         resp = await handler(request)
@@ -1093,6 +1274,8 @@ def make_app():
     if BASE:
         app.router.add_get(BASE, redirect)
     app.router.add_get(BASE + '/', index)
+    app.router.add_get(BASE + '/admin', admin_redirect)
+    app.router.add_get(BASE + '/admin/', admin_page)
     app.router.add_static(BASE + '/s/', STATIC, append_version=False)
     app.cleanup_ctx.append(sweeper)
     return app

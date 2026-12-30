@@ -12,7 +12,7 @@ const ROLE_RU = {inbox: 'Входящие', sent: 'Отправленные', dr
 const GRAD = [['#34c38f', '#1e9e8a'], ['#6b8afd', '#8b5cf6'], ['#f6a623', '#f2703a'], ['#ff6b81', '#d6336c'], ['#55d0e0', '#2f8fd6'],
   ['#a77bde', '#7b5bd6'], ['#ff8a5c', '#ea4c89'], ['#8e96ad', '#5d6680'], ['#4fb0ff', '#3a6df0'], ['#9bd04f', '#4ea63c']];
 const S = {user: null, prefs: {}, folders: [], folder: 'INBOX', filter: '', q: '', items: [], next: null, total: 0,
-  cur: null, picks: new Set(), loading: false, seq: 0, deep: false, reg: false, domain: document.body.dataset.domain || ''};
+  cur: null, picks: new Set(), loading: false, seq: 0, deep: false, domain: document.body.dataset.domain || ''};
 const BRAND = document.body.dataset.brand || 'Mail';
 
 /* ---------- запросы ---------- */
@@ -106,19 +106,29 @@ function confirmBox(text, yes) {
 }
 
 /* ---------- вход ---------- */
-function regScreen() {
+function inviteToken() { const m = /^#invite=([\w-]{16,100})$/.exec(location.hash); return m ? m[1] : ''; }
+function dropInvite() { try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { location.hash = ''; } }
+function goneScreen(text) {
+  root.innerHTML = `<div class="auth"><div class="card"><div class="logo">${esc(BRAND)} <b>Почта</b></div><p>${esc(text)}</p><button class="big" id="to-login">На страницу входа</button></div></div>`;
+  $('#to-login').onclick = () => { dropInvite(); boot(); };
+}
+function left(exp) {
+  const m = Math.max(1, Math.round((exp * 1000 - Date.now()) / 60000));
+  return m < 90 ? m + ' мин' : m < 2880 ? Math.round(m / 60) + ' ч' : Math.round(m / 1440) + ' дн';
+}
+function regScreen(token, inv) {
+  document.body.classList.remove('reading');
+  const dom = inv.domain || S.domain;
   root.innerHTML = `<div class="auth"><form class="card" autocomplete="off" novalidate>
    <div class="logo">${esc(BRAND)} <b>Почта</b></div>
-   <p>Новый ящик - выберите имя и придумайте пароль.</p>
-   <label class="fld"><span>Имя ящика</span><div class="inp-sfx"><input class="inp" type="text" name="rn" maxlength="32" autocapitalize="off" spellcheck="false" autocomplete="off" placeholder="ivan.petrov" autofocus><i>@${esc(S.domain)}</i></div></label>
+   <p>Вас пригласили завести ящик. ${inv.name ? 'Придумайте пароль.' : 'Выберите имя и придумайте пароль.'} Ссылка действует ещё ${left(inv.exp)} и годится для одного ящика.</p>
+   <label class="fld"><span>Имя ящика</span><div class="inp-sfx"><input class="inp" type="text" name="rn" maxlength="32" autocapitalize="off" spellcheck="false" autocomplete="off" placeholder="ivan.petrov" ${inv.name ? `value="${esc(inv.name)}" readonly` : 'autofocus'}><i>@${esc(dom)}</i></div></label>
    <label class="fld"><span>Как вас зовут <em>- увидят получатели, можно позже</em></span><input class="inp" type="text" name="fn" maxlength="100" autocomplete="name"></label>
    <label class="fld"><span>Пароль</span><input class="inp" type="password" name="p1" autocomplete="new-password" maxlength="128"></label>
    <label class="fld"><span>Пароль ещё раз</span><input class="inp" type="password" name="p2" autocomplete="new-password" maxlength="128"></label>
    <button class="big" type="submit">Создать ящик</button>
-   <div class="err"></div>
-   <div class="alt">Уже есть ящик? <button type="button" class="lnk" id="to-login">Войти</button></div></form></div>`;
+   <div class="err"></div></form></div>`;
   const f = $('form', root), err = t => { $('.err', f).textContent = t; f.classList.remove('shake'); void f.offsetWidth; f.classList.add('shake'); };
-  $('#to-login').onclick = () => authScreen('login');
   f.rn.addEventListener('input', () => { const v = f.rn.value.toLowerCase().replace(/@.*$/, '').replace(/[^a-z0-9._-]/g, ''); if (v !== f.rn.value) f.rn.value = v; });
   f.addEventListener('submit', async e => {
     e.preventDefault();
@@ -128,11 +138,17 @@ function regScreen() {
     if (f.p1.value !== f.p2.value) return err('Пароли не совпадают');
     const b = $('.big', f), old = b.innerHTML;
     b.disabled = true; b.innerHTML = '<div class="spin"></div>';
+    let r, d = {};
     try {
-      const d = await api('register', {body: {name, fullname: f.fn.value.trim(), password: f.p1.value}, auth: 1});
-      if (d.login) { await boot(); toast('Ящик ' + d.user + ' создан'); }
-      else authScreen('login', 'Ящик ' + d.user + ' создан - войдите');
-    } catch (ex) { err(ex.message); b.disabled = false; b.innerHTML = old; }
+      r = await fetch('api/register', {method: 'POST', credentials: 'same-origin', headers: {'X-Requested-With': 'glhf-mail', 'Content-Type': 'application/json'},
+        body: JSON.stringify({token, name, fullname: f.fn.value.trim(), password: f.p1.value})});
+      try { d = await r.json(); } catch (ex) {}
+    } catch (ex) { b.disabled = false; b.innerHTML = old; return err('Нет связи с сервером'); }
+    if (r.status === 410) return goneScreen(d.error || 'Ссылка больше не действует.');
+    if (!r.ok) { b.disabled = false; b.innerHTML = old; return err(d.error || 'Ошибка ' + r.status); }
+    dropInvite();
+    if (d.login) { await boot(); toast('Ящик ' + d.user + ' создан'); }
+    else authScreen('login', 'Ящик ' + d.user + ' создан - войдите');
   });
 }
 function authScreen(kind, note) {
@@ -145,10 +161,8 @@ function authScreen(kind, note) {
     : `<label class="fld"><span>Адрес</span><input class="inp" type="text" name="username" autocomplete="username" placeholder="имя@${esc(S.domain)}" autocapitalize="off" spellcheck="false" autofocus required></label>
        <label class="fld"><span>Пароль</span><input class="inp" type="password" name="password" autocomplete="current-password" required></label>`}
    <button class="big" type="submit">${gate ? ico('lock') + 'Открыть' : 'Войти'}</button>
-   <div class="err">${esc(note || '')}</div>
-   ${!gate && S.reg ? '<div class="alt">Нет ящика? <button type="button" class="lnk" id="to-reg">Создать</button></div>' : ''}</form></div>`;
+   <div class="err">${esc(note || '')}</div></form></div>`;
   const f = $('form', root);
-  if ($('#to-reg')) $('#to-reg').onclick = regScreen;
   f.addEventListener('submit', async e => {
     e.preventDefault();
     const b = $('.big', f), old = b.innerHTML;
@@ -575,10 +589,15 @@ async function logout() { try { await api('logout', {body: {}}); } catch (e) {} 
 
 /* ---------- запуск ---------- */
 async function boot() {
+  const token = inviteToken();
+  if (token) {             // ссылка-приглашение: форма создания ящика вместо входа
+    try { return regScreen(token, await api('invite', {body: {token}, auth: 1})); }
+    catch (e) { return goneScreen(e.message); }
+  }
   let st;
   try { st = await api('state', {auth: 1}); } catch (e) { root.innerHTML = `<div class="auth"><div class="card"><div class="logo">${esc(BRAND)} <b>Почта</b></div><p>${esc(e.message)}</p><button class="big" id="again">Повторить</button></div></div>`; $('#again').onclick = boot; return; }
   if (!st.gate) return authScreen('gate');
-  S.reg = !!st.reg; if (st.domain) S.domain = st.domain;
+  if (st.domain) S.domain = st.domain;
   if (!st.user) return authScreen('login');
   S.user = st.user; S.prefs = st.prefs || {};
   if (S.prefs.theme) setTheme(S.prefs.theme);
@@ -593,5 +612,6 @@ document.addEventListener('keydown', e => {
 });
 setInterval(() => { if (S.user && !document.hidden && !layer.firstChild) refresh(false); }, 60000);
 document.addEventListener('visibilitychange', () => { if (S.user && !document.hidden && !layer.firstChild) refresh(false); });
+window.addEventListener('hashchange', () => { if (inviteToken()) { closeLayer(); boot(); } });
 boot();
 })();

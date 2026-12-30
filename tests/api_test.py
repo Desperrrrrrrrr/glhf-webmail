@@ -1,6 +1,6 @@
 """Проверка всех действий под настоящим ящиком. Запускать на сервере, где работает glhf-mail:
    GP=<пароль доступа или пусто> MU=<ящик> MP=<пароль ящика> [URL=http://127.0.0.1:3002/mail] python3 tests/api_test.py
-Шлёт письмо самому себе, проверяет все действия и убирает за собой. Лучше брать отдельный тестовый ящик."""
+Шлёт письмо самому себе, проверяет все действия и убирает за собой. Трогает только свои письма (ищет их по метке)."""
 import json, os, sys, time, urllib.request, uuid
 A = os.environ.get('URL', 'http://127.0.0.1:3002/mail').rstrip('/') + '/api/'
 GP, U, P = os.environ.get('GP', ''), os.environ['MU'], os.environ['MP']
@@ -60,22 +60,24 @@ ok('answered flag', [i for i in call('messages?folder=INBOX&fresh=1&q=' + quote(
 d1 = call('draft', form=[('to', 'кто-то без адреса'), ('subject', 'Черновик ' + tag), ('text', 'набросок'), ('file', ('d.txt', 'text/plain', b'abc'))])
 ok('draft saved', d1.get('uid') and len(d1['attachments']) == 1, d1)
 d2 = call('draft', form=[('to', U), ('subject', 'Черновик2 ' + tag), ('text', 'набросок 2'), ('draft_uid', str(d1['uid'])), ('fwd_uid', str(d1['uid'])), ('fwd_folder', d1['folder']), ('fwd_parts', str(d1['attachments'][0]['i']))])
-dl = call('messages?folder=Drafts&fresh=1')['items']
+dl = call('messages?folder=Drafts&fresh=1&q=' + quote(tag))['items']
 ok('draft replaced, file kept', d2.get('uid') and len(dl) == 1 and dl[0]['attach'] and 'Черновик2' in dl[0]['subject'], [x['subject'] for x in dl])
-ok('draft delete', call('delete', {'folder': 'Drafts', 'uids': [d2['uid']]}).get('ok') and not call('messages?folder=Drafts&fresh=1')['items'])
+ok('draft delete', call('delete', {'folder': 'Drafts', 'uids': [d2['uid']]}).get('ok') and not call('messages?folder=Drafts&fresh=1&q=' + quote(tag))['items'])
 # перенос, корзина, удаление
 ok('move to Junk', call('move', {'folder': 'INBOX', 'uids': [uid], 'role': 'junk'}).get('ok'))
-j = call('messages?folder=Junk&fresh=1')['items']
+j = call('messages?folder=Junk&fresh=1&q=' + quote(tag))['items']
 ok('in Junk', len(j) == 1)
 ok('back to INBOX', call('move', {'folder': 'Junk', 'uids': [j[0]['uid']], 'role': 'inbox'}).get('ok'))
 ids = [i['uid'] for i in call('messages?folder=INBOX&fresh=1&q=' + quote(tag))['items']]
 ok('delete -> Trash', len(ids) == 2 and call('delete', {'folder': 'INBOX', 'uids': ids}).get('ok'))
-t = [i['uid'] for i in call('messages?folder=Trash&fresh=1')['items']]
+t = [i['uid'] for i in call('messages?folder=Trash&fresh=1&q=' + quote(tag))['items']]      # только свои письма
 ok('in Trash', len(t) == 2)
-ok('delete forever', call('delete', {'folder': 'Trash', 'uids': t}).get('ok') and not call('messages?folder=Trash&fresh=1')['items'])
+ok('delete forever', call('delete', {'folder': 'Trash', 'uids': t}).get('ok') and not call('messages?folder=Trash&fresh=1&q=' + quote(tag))['items'])
 s = [i['uid'] for i in call('messages?folder=Sent&fresh=1&q=' + quote(tag))['items']]
 ok('cleanup Sent', len(s) == 2 and call('delete', {'folder': 'Sent', 'uids': s, 'forever': True}).get('ok'))
-ok('prefs', call('prefs', {'name': '', 'signature': '', 'theme': 'glhf-dark'}).get('prefs') is not None)
+pr = call('state').get('prefs') or {}
+ok('prefs', call('prefs', {'theme': 'sea'}).get('prefs', {}).get('theme') == 'sea'
+   and call('prefs', {'theme': pr.get('theme', 'glhf-dark')}).get('prefs') is not None)
 ok('bad address', call('send', form=[('to', 'не адрес'), ('subject', 'x'), ('text', 'x')]).get('_status') == 400)
 f = {x['name']: (x['total'], x['unseen']) for x in call('folders')['folders']}
 print('folders at end:', f)
