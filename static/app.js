@@ -353,7 +353,7 @@ function moveMenu(anchor, uids) {
 /* ---------- чтение ---------- */
 function renderView() {
   const v = $('#view'); if (!v) return;
-  if (!S.cur) { v.innerHTML = `<div class="hello">${ico('inbox')}<h2>${esc(S.filter === 'flagged' ? 'Важные' : fname(curFolder()))}</h2><div>Выберите письмо слева</div></div>`; return; }
+  if (!S.cur) { v.innerHTML = `<div class="hello">${ico('inbox')}<h2>${esc(S.filter === 'flagged' ? 'Важные' : fname(curFolder()))}</h2><div>Выберите письмо слева</div></div><a class="egg" href="https://gl-hf.ru" target="_blank" rel="noopener" aria-label="gl-hf.ru"><b>gl·hf</b><i>good luck, have fun</i></a>`; return; }
 }
 function renderHead() {
   const m = S.cur, vh = $('#view .vh'); if (!m || !vh || m.loading) return;
