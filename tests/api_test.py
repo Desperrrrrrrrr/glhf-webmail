@@ -78,6 +78,10 @@ ok('cleanup Sent', len(s) == 2 and call('delete', {'folder': 'Sent', 'uids': s, 
 pr = call('state').get('prefs') or {}
 ok('prefs', call('prefs', {'theme': 'sea'}).get('prefs', {}).get('theme') == 'sea'
    and call('prefs', {'theme': pr.get('theme', 'glhf-dark')}).get('prefs') is not None)
+ct = [x['email'].lower() for x in call('contacts')['items']]
+ok('contacts remember recipient', U.lower() in ct, ct[:5])
+ok('contacts forget', call('contacts/forget', {'email': U}).get('ok')
+   and U.lower() not in [x['email'].lower() for x in call('contacts')['items']])
 ok('bad address', call('send', form=[('to', 'не адрес'), ('subject', 'x'), ('text', 'x')]).get('_status') == 400)
 f = {x['name']: (x['total'], x['unseen']) for x in call('folders')['folders']}
 print('folders at end:', f)

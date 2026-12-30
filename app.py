@@ -554,6 +554,81 @@ def save_prefs(user, upd):
     return p
 
 
+# ---------- адреса для подсказок ----------
+CT_MAX = 500
+CT_SEED = 300
+CT_LOCK = threading.Lock()
+ADDR_RE = r'[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+'
+
+
+def contacts_path(user):
+    return DATA / 'contacts' / (hashlib.sha256(user.encode()).hexdigest()[:32] + '.json')
+
+
+def load_contacts(user):
+    """Словарь адресов или None, если список ещё не собирался."""
+    try:
+        d = json.loads(contacts_path(user).read_text('utf-8'))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def save_contacts(user, d):
+    if len(d) > CT_MAX:
+        for k in sorted(d, key=lambda k: d[k].get('t', 0))[:len(d) - CT_MAX]:
+            del d[k]
+    path = contacts_path(user)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(d, ensure_ascii=False), 'utf-8')
+    tmp.replace(path)
+
+
+def add_contact(d, name, addr, ts):
+    addr = (addr or '').strip()
+    if not re.fullmatch(ADDR_RE, addr) or len(addr) > 200:
+        return
+    x = d.setdefault(addr.lower(), {'e': addr, 'n': '', 'c': 0, 't': 0})
+    x['c'] += 1
+    if ts >= x['t']:
+        x['t'] = ts
+        x['e'] = addr
+        if name:
+            x['n'] = str(name)[:100]
+    elif name and not x['n']:
+        x['n'] = str(name)[:100]
+
+
+def note_contacts(c, sess, pairs):
+    """Запомнить адресатов отправленного письма."""
+    seeded = seed_contacts(c, sess) if load_contacts(sess.user) is None else None
+    with CT_LOCK:
+        d = load_contacts(sess.user)
+        if d is None:
+            d = seeded or {}
+        for n, a in pairs:
+            add_contact(d, n, a, int(time.time()))
+        save_contacts(sess.user, d)
+
+
+def seed_contacts(c, sess):
+    """Первый раз список берётся из последних отправленных писем."""
+    d = {}
+    try:
+        c.select_folder(role_folder(c, sess, 'sent'), readonly=True)
+        uids = sorted(c.search(['ALL']))[-CT_SEED:]
+        for uid, x in (c.fetch(uids, ['ENVELOPE', 'INTERNALDATE']) if uids else {}).items():
+            e, idt = x.get(b'ENVELOPE'), x.get(b'INTERNALDATE')
+            if not e:
+                continue
+            for a in env_addrs(e.to) + env_addrs(e.cc) + env_addrs(e.bcc):
+                add_contact(d, a['name'], a['email'], int(idt.timestamp()) if idt else 0)
+    except Exception:
+        pass
+    return d
+
+
 # ---------- обработчики ----------
 routes = web.RouteTableDef()
 
@@ -1040,12 +1115,40 @@ async def prefs(request):
     return web.json_response({'prefs': save_prefs(s.user, await request.json())})
 
 
+@routes.get(BASE + '/api/contacts')
+async def contacts(request):
+    s = need(request)
+
+    def go(c):
+        d = load_contacts(s.user)
+        if d is None:
+            d = seed_contacts(c, s)
+            with CT_LOCK:
+                if load_contacts(s.user) is None:
+                    save_contacts(s.user, d)
+        return d
+    d = await io(s, go)
+    items = sorted(d.values(), key=lambda x: (-x.get('t', 0), -x.get('c', 0)))
+    return web.json_response({'items': [{'email': x['e'], 'name': x.get('n', '')} for x in items]})
+
+
+@routes.post(BASE + '/api/contacts/forget')
+async def contacts_forget(request):
+    s = need(request)
+    addr = str((await request.json()).get('email') or '').strip().lower()
+    with CT_LOCK:
+        d = load_contacts(s.user)
+        if d and d.pop(addr, None):
+            save_contacts(s.user, d)
+    return web.json_response({'ok': True})
+
+
 # ---------- отправка и черновики ----------
 def split_addrs(v):
     out = []
     for n, a in getaddresses([v or '']):
         a = a.strip()
-        if a and re.fullmatch(r'[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+', a):
+        if a and re.fullmatch(ADDR_RE, a):
             out.append((n, a))
         elif a:
             raise ValueError(a)
@@ -1155,6 +1258,11 @@ async def send(request):
                 pass
         drop_draft(c, s, f)
         s.cache.clear()
+        try:
+            note_contacts(c, s, [x for h in ('to', 'cc', 'bcc') for x in split_addrs(f.get(h, ''))
+                                   if x[1] not in (refused or {})])
+        except Exception:
+            pass
         return {'ok': True, 'warn': warn, 'refused': list(refused or {})}
     res = await io(s, go)
     return web.json_response(res, status=400 if res.get('error') else 200)

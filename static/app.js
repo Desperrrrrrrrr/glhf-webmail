@@ -479,6 +479,56 @@ async function sendMail(d, files) {
   if (['sent', 'drafts'].includes(curFolder().role)) loadList(false, true);
   return r;
 }
+/* ---------- подсказка адресов ---------- */
+let CT = null;
+async function loadContacts() {
+  if (!CT) { try { CT = (await api('contacts')).items || []; } catch (e) { return []; } }
+  return CT;
+}
+function suggest(inp, host) {
+  let box = null, items = [], act = 0;
+  const caret = () => inp.selectionStart ?? inp.value.length;
+  const tok = () => { const v = inp.value.slice(0, caret()), i = Math.max(v.lastIndexOf(','), v.lastIndexOf(';')) + 1; return {from: i, text: v.slice(i).trim().toLowerCase()}; };
+  const hide = () => { if (box) box.remove(); box = null; items = []; };
+  const mark = () => $$('.si', box).forEach((el, i) => el.classList.toggle('on', i === act));
+  const pick = c => {
+    const head = inp.value.slice(0, tok().from), tail = inp.value.slice(caret()).replace(/^[^,;]*[,;]?\s*/, '');
+    const start = head + (head ? ' ' : '') + c.email + ', ';
+    inp.value = start + tail; inp.setSelectionRange(start.length, start.length);
+    hide(); inp.dispatchEvent(new Event('input', {bubbles: true}));
+  };
+  const show = () => {
+    const t = tok().text;
+    if (!t || !CT || document.activeElement !== inp) return hide();
+    const have = new Set(inp.value.toLowerCase().split(/[,;]/).map(x => (x.match(/[^\s<>"]+@[^\s<>"]+/) || [''])[0]));
+    const rank = c => { const e = c.email.toLowerCase(), n = (c.name || '').toLowerCase(); return e.startsWith(t) ? 0 : n.startsWith(t) ? 1 : e.includes('@' + t) || n.includes(' ' + t) ? 2 : e.includes(t) || n.includes(t) ? 3 : 9; };
+    items = CT.filter(c => !have.has(c.email.toLowerCase())).map((c, i) => [rank(c), i, c]).filter(x => x[0] < 9).sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, 6).map(x => x[2]);
+    if (!items.length) return hide();
+    if (!box) { box = document.createElement('div'); box.className = 'sug'; host.append(box); }
+    act = 0;
+    box.innerHTML = items.map((c, i) => `<div class="si" data-i="${i}">${ava(c)}<div class="st"><div class="sn">${esc(c.name || c.email)}</div>${c.name ? `<div class="se">${esc(c.email)}</div>` : ''}</div><button class="sx" type="button" title="Больше не подсказывать этот адрес">${ico('x')}</button></div>`).join('');
+    const r = inp.getBoundingClientRect(), w = Math.min(Math.max(r.width, 260), 440, innerWidth - 20);
+    box.style.width = w + 'px'; box.style.left = Math.max(10, Math.min(r.left - 8, innerWidth - w - 10)) + 'px'; box.style.top = r.bottom + 4 + 'px';
+    mark();
+    box.onpointermove = e => { const el = e.target.closest('.si'); if (el && +el.dataset.i !== act) { act = +el.dataset.i; mark(); } };
+    box.onpointerdown = e => {
+      e.preventDefault();
+      const el = e.target.closest('.si'); if (!el) return;
+      const c = items[+el.dataset.i];
+      if (e.target.closest('.sx')) { CT = CT.filter(x => x !== c); api('contacts/forget', {body: {email: c.email}}).catch(() => {}); return show(); }
+      pick(c);
+    };
+  };
+  inp.addEventListener('input', show);
+  inp.addEventListener('blur', hide);
+  inp.addEventListener('keydown', e => {
+    if (!box) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); act = (act + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length; mark(); }
+    else if ((e.key === 'Enter' || e.key === 'Tab') && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); pick(items[act]); }
+    else if (e.key === 'Escape') { e.stopPropagation(); hide(); }
+  });
+  return hide;
+}
 function compose({mode, src}) {
   const d = mode ? draftFrom(mode, src) : {to: '', cc: '', bcc: '', subject: '', text: '', quote: '', fwd: []};
   if (mode !== 'draft') d.text = sign() + (d.quote || '');
@@ -500,6 +550,9 @@ function compose({mode, src}) {
   if (d.cc || d.bcc) { g('r-cc').hidden = g('r-bcc').hidden = false; g('c-more').hidden = true; }
   g('c-more').onclick = () => { g('r-cc').hidden = g('r-bcc').hidden = false; g('c-more').hidden = true; g('c-cc').focus(); };
   dl.addEventListener('input', () => dirty = true);
+  loadContacts();
+  const hides = ['c-to', 'c-cc', 'c-bcc'].map(id => suggest(g(id), dl.parentNode));
+  $('.db', dl).addEventListener('scroll', () => hides.forEach(h => h()));
   const drawAtt = () => {
     g('c-att').innerHTML = d.fwd.map((a, i) => fileHtml(a, null, 'w' + i)).join('') + files.map((f, i) => fileHtml({name: f.name, size: f.size}, null, 'f' + i)).join('');
     $$('[data-rm]', dl).forEach(b => b.onclick = () => { const k = b.dataset.rm; (k[0] === 'w' ? d.fwd : files).splice(+k.slice(1), 1); drawAtt(); });
@@ -549,7 +602,7 @@ function compose({mode, src}) {
       if (!c.subject.trim() && !(await confirmKeep('Отправить письмо без темы?'))) return;
       const old = b.innerHTML; b.disabled = true; b.innerHTML = '<div class="spin"></div>Отправляю…';
       try {
-        await sendMail(c, files); sent = true; closeLayer(); toast('Письмо отправлено');
+        await sendMail(c, files); sent = true; CT = null; closeLayer(); toast('Письмо отправлено');
         if (mode === 'draft' && curFolder().role === 'drafts') dropFromList([src.uid]);
         if (src && (mode === 'reply' || mode === 'replyall')) patch([src.uid], {answered: true});
       } catch (err) { toast(err.message, true); b.disabled = false; b.innerHTML = old; }
