@@ -206,7 +206,16 @@ function shell() {
   let t;
   $('#q').addEventListener('input', e => { clearTimeout(t); t = setTimeout(() => { S.q = e.target.value.trim(); S.deep = false; $('#q-x').hidden = !S.q; loadList(); }, 350); });
   $('#q-x').onclick = () => { $('#q').value = ''; S.q = ''; S.deep = false; $('#q-x').hidden = true; loadList(); };
-  $('#items').addEventListener('scroll', e => { const el = e.currentTarget; if (S.next != null && !S.loading && el.scrollTop + el.clientHeight > el.scrollHeight - 300) loadList(true); });
+  let scrollTick = false;
+  $('#items').addEventListener('scroll', e => {
+    if (scrollTick) return;
+    scrollTick = true;
+    const el = e.currentTarget;
+    requestAnimationFrame(() => {
+      scrollTick = false;
+      if (S.next != null && !S.loading && el.scrollTop + el.clientHeight > el.scrollHeight - 300) loadList(true);
+    });
+  }, { passive: true });
   $('#items').addEventListener('click', e => {
     const it = e.target.closest('.it'); if (!it) return;
     const uid = +it.dataset.uid;
