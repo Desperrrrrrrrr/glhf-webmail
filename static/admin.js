@@ -71,6 +71,7 @@ async function panel() {
      <td>${x.status === 'active' ? `<button class="btn" data-revoke="${esc(x.id)}">Отозвать</button>` : ''}</td></tr>`).join('');
   root.innerHTML = `<div class="adm">
    <div class="adm-top"><div class="logo">${esc(BRAND)} <b>Почта</b></div><span>администратор</span><div class="sp"></div>
+     <div class="adm-th" title="Расцветка">${Object.entries(THEMES).map(([k, n]) => `<button type="button" class="t-${k}${document.body.dataset.t === k ? ' on' : ''}" data-theme="${k}" title="${n}" aria-label="${n}"></button>`).join('')}</div>
      <a class="btn" href="../">К почте</a><button class="btn" id="out">Выйти</button></div>
    ${d.ready ? '' : '<div class="adm-warn">Создание ящиков не настроено: не заданы MAILUI_REG_API и MAILUI_REG_KEY. Пока это так, ссылки выдавать нельзя. Как подключить - в docs/REGISTRATION.md.</div>'}
    <form class="adm-box" autocomplete="off">
@@ -93,6 +94,7 @@ async function panel() {
   const f = $('form', root);
   f.name.addEventListener('input', () => { const v = f.name.value.toLowerCase().replace(/@.*$/, '').replace(/[^a-z0-9._-]/g, ''); if (v !== f.name.value) f.name.value = v; });
   if (fresh) { $('#copy').onclick = () => copy(fresh.url); $('#link').onfocus = e => e.target.select(); }
+  root.querySelectorAll('[data-theme]').forEach(b => b.onclick = () => { setTheme(b.dataset.theme); root.querySelectorAll('[data-theme]').forEach(x => x.classList.toggle('on', x === b)); });
   $('#out').onclick = async () => { try { await api('logout', {}); } catch (e) {} fresh = null; loginScreen(); };
   f.addEventListener('submit', async e => {
     e.preventDefault();
@@ -109,8 +111,16 @@ async function panel() {
   });
 }
 
+const THEMES = {'glhf-dark': 'Тёмная', 'glhf-light': 'Светлая', 'sea': 'Морская', 'amber': 'Графит и янтарь'};
+function setTheme(t) {
+  if (!THEMES[t]) t = 'glhf-dark';
+  document.body.dataset.t = t;
+  try { localStorage.setItem('glhf-mail-theme', t); } catch (e) {}
+}
 (async () => {
-  try { document.body.dataset.t = localStorage.getItem('glhf-mail-theme') || 'glhf-dark'; } catch (e) {}
+  let t0 = 'glhf-dark';
+  try { t0 = localStorage.getItem('glhf-mail-theme') || t0; } catch (e) {}
+  setTheme(t0);
   let st;
   try { st = await api('state'); } catch (e) { root.innerHTML = `<div class="auth"><div class="card"><p>${esc(e.message)}</p></div></div>`; return; }
   if (st.ok) panel(); else loginScreen();
