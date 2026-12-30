@@ -247,7 +247,7 @@ function renderRail() {
 }
 function renderChips() {
   const f = curFolder();
-  const c = [['', 'Все'], ['unread', 'Непрочитанные' + (f.unseen ? ' · ' + f.unseen : '')], ['attach', 'С файлами'], ['flagged', 'Важные']];
+  const c = [['', 'Все'], ['unread', 'Непрочитанные' + (f.unseen ? ' <b>' + f.unseen + '</b>' : '')], ['attach', 'С файлами'], ['flagged', 'Важные']];
   $('#chips').innerHTML = c.map(([k, v]) => `<button class="chip ${S.filter === k ? 'act' : ''}" data-k="${k}">${v}</button>`).join('');
   $$('#chips .chip').forEach(b => b.onclick = () => { S.filter = b.dataset.k; afterFolder(); });
 }
