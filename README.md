@@ -6,15 +6,15 @@
 Выглядит как современный мессенджер: слева письма, справа открытое письмо, быстрый ответ внизу,
 плавные переходы, четыре расцветки, нормально работает на телефоне.
 
-![Тёмная тема](docs/img/dark.png)
+[![Тёмная тема](docs/img/dark.png)](docs/img/dark.png?raw=true)
 
 | Светлая | Морская | Графит и янтарь |
 |---|---|---|
-| ![](docs/img/light.png) | ![](docs/img/sea.png) | ![](docs/img/amber.png) |
+| [![](docs/img/light.png)](docs/img/light.png?raw=true) | [![](docs/img/sea.png)](docs/img/sea.png?raw=true) | [![](docs/img/amber.png)](docs/img/amber.png?raw=true) |
 
 | Новое письмо | Вход | Телефон |
 |---|---|---|
-| ![](docs/img/compose.png) | ![](docs/img/login.png) | ![](docs/img/mobile-list.png) |
+| [![](docs/img/compose.png)](docs/img/compose.png?raw=true) | [![](docs/img/login.png)](docs/img/login.png?raw=true) | [![](docs/img/mobile-list.png)](docs/img/mobile-list.png?raw=true) |
 
 ## Что это и чем не является
 
