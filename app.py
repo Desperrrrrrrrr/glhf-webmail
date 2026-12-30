@@ -1,0 +1,1107 @@
+#!/usr/bin/env python3
+"""glhf-mail - лёгкий веб-интерфейс к своему почтовому серверу (IMAP + SMTP).
+
+Один файл на Python (aiohttp) + статика без сборки. Своей базы писем нет: всё читается и
+пишется прямо в почтовый сервер под логином и паролем ящика.
+По умолчанию слушает только 127.0.0.1 - наружу его отдаёт nginx (или другой обратный прокси) по HTTPS.
+Все настройки - из переменных окружения MAILUI_* (см. README и deploy/mailui.env.example).
+"""
+import asyncio
+import base64
+import email
+import email.header
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import smtplib
+import ssl
+import sys
+import threading
+import time
+from email import policy
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, getaddresses, make_msgid
+from pathlib import Path
+from urllib.parse import quote
+
+import aiohttp
+from aiohttp import web
+from imapclient import IMAPClient
+from imapclient.exceptions import IMAPClientError, LoginError
+import nh3
+
+try:                                  # хэш пароля при регистрации (SHA512-CRYPT, как в dovecot)
+    import crypt                      # есть в Python до 3.12 включительно
+except ImportError:
+    try:
+        import crypt_r as crypt       # Python 3.13+: pip install crypt-r
+    except ImportError:
+        crypt = None
+
+def env(name, default=''):
+    return os.environ.get('MAILUI_' + name, default).strip()
+
+
+BASE = ('/' + env('BASE', '/mail').strip('/')).rstrip('/')      # адрес на сайте: /mail; пусто - корень
+CPATH = BASE or '/'
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / 'static'
+BRAND = env('BRAND', 'GL·HF')                   # название в шапке: «<BRAND> Почта»
+DOMAIN = env('DOMAIN').lower()                  # основной домен ящиков: example.com
+ANY_DOMAIN = env('ANY_DOMAIN') == '1'           # пускать ящики любых доменов этого почтового сервера
+LISTEN, PORT = env('HOST', '127.0.0.1'), int(env('PORT', '3002'))
+SECRET = env('SECRET').encode()
+GATE_HASH = env('GATE_HASH')                    # пусто - без общего «пароля доступа» к странице
+DATA = Path(env('DATA', '/var/lib/glhf-mail'))
+IMAP_HOST, IMAP_PORT, IMAP_TLS = env('IMAP_HOST', '127.0.0.1'), int(env('IMAP_PORT', '143')), env('IMAP_TLS', 'starttls')
+SMTP_HOST, SMTP_PORT, SMTP_TLS = env('SMTP_HOST', '127.0.0.1'), int(env('SMTP_PORT', '587')), env('SMTP_TLS', 'starttls')
+GATE_TTL = 30 * 86400
+SESS_IDLE = 7 * 86400
+MAX_SEND = int(env('MAX_SEND_MB', '18')) * 1024 * 1024
+# Регистрация ящиков - через ваш небольшой внутренний сервис (см. docs/REGISTRATION.md); пусто - регистрации нет
+REG_API = env('REG_API').rstrip('/')
+REG_KEY = env('REG_KEY') or env('SITE_KEY')
+REG_PER_IP_DAY, REG_PER_DAY = int(env('REG_PER_IP_DAY', '3')), int(env('REG_PER_DAY', '30'))
+VERSION = str(int(max(f.stat().st_mtime for f in [HERE / 'app.py', *STATIC.glob('app.*')])))
+
+# Проверка сертификата почтового сервера: по умолчанию выключена только для соединения с этой же машиной
+LOCAL = {'127.0.0.1', 'localhost', '::1'}
+TLS_VERIFY = env('TLS_VERIFY', '0' if IMAP_HOST in LOCAL and SMTP_HOST in LOCAL else '1') == '1'
+TLS = ssl.create_default_context()
+if not TLS_VERIFY:
+    TLS.check_hostname = False
+    TLS.verify_mode = ssl.CERT_NONE
+
+ROLES = {'inbox': 'INBOX', 'sent': 'Sent', 'drafts': 'Drafts', 'junk': 'Junk', 'trash': 'Trash'}
+ROLE_BY_FLAG = {b'\\Sent': 'sent', b'\\Drafts': 'drafts', b'\\Junk': 'junk', b'\\Trash': 'trash', b'\\Archive': 'archive'}
+ROLE_BY_NAME = {'inbox': 'inbox', 'sent': 'sent', 'sent items': 'sent', 'sent messages': 'sent', 'отправленные': 'sent',
+                'drafts': 'drafts', 'черновики': 'drafts', 'junk': 'junk', 'spam': 'junk', 'спам': 'junk',
+                'trash': 'trash', 'deleted items': 'trash', 'deleted messages': 'trash', 'корзина': 'trash',
+                'archive': 'archive', 'архив': 'archive'}
+ROLE_ORDER = ['inbox', 'drafts', 'sent', 'archive', 'junk', 'trash']
+
+
+# ---------- пароль доступа к странице ----------
+def gate_hash(pw: str, salt: bytes = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return salt.hex() + '$' + h.hex()
+
+
+def gate_check(pw: str) -> bool:
+    try:
+        salt, h = GATE_HASH.split('$')
+        return hmac.compare_digest(gate_hash(pw, bytes.fromhex(salt)), GATE_HASH)
+    except Exception:
+        return False
+
+
+def sign(val: str) -> str:
+    return hmac.new(SECRET, val.encode(), hashlib.sha256).hexdigest()
+
+
+# пропуск привязан к текущему паролю доступа: сменили пароль - старые пропуска перестают действовать
+GATE_TAG = 'gate:' + hashlib.sha256(GATE_HASH.encode()).hexdigest()[:16] + ':'
+
+
+def gate_cookie() -> str:
+    exp = str(int(time.time()) + GATE_TTL)
+    return exp + '.' + sign(GATE_TAG + exp)
+
+
+def gate_ok(request) -> bool:
+    if not GATE_HASH:
+        return True
+    c = request.cookies.get('mg', '')
+    try:
+        exp, sig = c.split('.')
+        return int(exp) > time.time() and hmac.compare_digest(sig, sign(GATE_TAG + exp))
+    except Exception:
+        return False
+
+
+# ---------- защита от подбора ----------
+FAILS = {}
+
+
+def blocked(ip, kind):
+    now = time.time()
+    lst = [t for t in FAILS.get((ip, kind), []) if now - t < 900]
+    FAILS[(ip, kind)] = lst
+    return len(lst) >= 8
+
+
+def fail(ip, kind):
+    FAILS.setdefault((ip, kind), []).append(time.time())
+    if len(FAILS) > 5000:
+        FAILS.clear()
+
+
+def client_ip(request):
+    return request.headers.get('X-Real-IP') or request.remote or '?'
+
+
+# ---------- сессии ----------
+class Sess:
+    def __init__(self, user, pw):
+        self.user, self.pw = user, pw
+        self.conn = None
+        self.lock = threading.Lock()
+        self.last = time.time()
+        self.cache = {}          # (folder, критерии) -> (время, uids)
+        self.raw = {}            # (folder, uid) -> письмо целиком (последние несколько)
+        self.preview = True
+        self.roles = {}
+
+    def connect(self):
+        c = IMAPClient(IMAP_HOST, port=IMAP_PORT, ssl=IMAP_TLS == 'ssl', ssl_context=TLS if IMAP_TLS == 'ssl' else None,
+                       timeout=45)
+        if IMAP_TLS == 'starttls':
+            c.starttls(ssl_context=TLS)
+        c.login(self.user, self.pw)
+        self.conn = c
+        return c
+
+    def run(self, fn):
+        """Выполнить fn(conn) под замком; при обрыве соединения - один раз переподключиться."""
+        with self.lock:
+            for attempt in (0, 1):
+                try:
+                    c = self.conn or self.connect()
+                    return fn(c)
+                except LoginError:
+                    raise
+                except (IMAPClientError, OSError, ssl.SSLError, EOFError) as e:
+                    self.close()
+                    if attempt:
+                        raise
+
+    def close(self):
+        try:
+            if self.conn:
+                self.conn.shutdown()
+        except Exception:
+            pass
+        self.conn = None
+
+
+SESS = {}
+
+
+def get_sess(request):
+    s = SESS.get(request.cookies.get('ms', ''))
+    if not s:
+        return None
+    if time.time() - s.last > SESS_IDLE:
+        s.close()
+        SESS.pop(request.cookies.get('ms', ''), None)
+        return None
+    s.last = time.time()
+    return s
+
+
+async def io(sess, fn):
+    return await asyncio.get_running_loop().run_in_executor(None, sess.run, fn)
+
+
+def jerr(status, msg, **kw):
+    return web.json_response({'error': msg, **kw}, status=status)
+
+
+# ---------- разбор заголовков ----------
+def dh(v):
+    """Раскодировать заголовок (=?utf-8?...?=) в обычную строку."""
+    if v is None:
+        return ''
+    if isinstance(v, bytes):
+        v = v.decode('utf-8', 'replace')
+    try:
+        parts = email.header.decode_header(v)
+        out = ''
+        for txt, cs in parts:
+            if isinstance(txt, bytes):
+                try:
+                    out += txt.decode(cs or 'utf-8', 'replace')
+                except LookupError:
+                    out += txt.decode('utf-8', 'replace')
+            else:
+                out += txt
+        return re.sub(r'\s+', ' ', out).strip()
+    except Exception:
+        return str(v)
+
+
+def env_addrs(lst):
+    res = []
+    for a in lst or ():
+        mb = (a.mailbox or b'').decode('utf-8', 'replace')
+        host = (a.host or b'').decode('utf-8', 'replace')
+        if not mb:
+            continue
+        res.append({'name': dh(a.name), 'email': mb + ('@' + host if host else '')})
+    return res
+
+
+def hdr_addrs(msg, name):
+    res = []
+    for n, a in getaddresses([str(x) for x in msg.get_all(name, [])]):
+        if a:
+            res.append({'name': dh(n), 'email': a})
+    return res
+
+
+def has_attach(bs):
+    if isinstance(bs, (tuple, list)):
+        return any(has_attach(x) for x in bs)
+    return isinstance(bs, bytes) and bs.lower() == b'attachment'
+
+
+def flags_of(fl):
+    fl = {f.lower() if isinstance(f, bytes) else str(f).encode().lower() for f in fl or ()}
+    return {'seen': b'\\seen' in fl, 'flagged': b'\\flagged' in fl, 'answered': b'\\answered' in fl,
+            'draft': b'\\draft' in fl}
+
+
+# ---------- папки ----------
+def list_folders(c, sess):
+    raw = c.list_folders()
+    names = {n for _, _, n in raw}
+    missing = [v for k, v in ROLES.items() if k != 'inbox' and not any(
+        ROLE_BY_NAME.get(n.lower()) == k or any(ROLE_BY_FLAG.get(f) == k for f in fl) for fl, _, n in raw)]
+    for m in missing:
+        if m not in names:
+            try:
+                c.create_folder(m)
+                c.subscribe_folder(m)
+            except Exception:
+                pass
+    if missing:
+        raw = c.list_folders()
+    out, roles = [], {}
+    for fl, delim, name in raw:
+        if b'\\Noselect' in fl or b'\\NonExistent' in fl:
+            continue
+        role = next((ROLE_BY_FLAG[f] for f in fl if f in ROLE_BY_FLAG), None) or ROLE_BY_NAME.get(name.lower())
+        if role in roles:
+            role = None
+        if role:
+            roles[role] = name
+        try:
+            st = c.folder_status(name, ['MESSAGES', 'UNSEEN'])
+            total, unseen = st.get(b'MESSAGES', 0), st.get(b'UNSEEN', 0)
+        except Exception:
+            total = unseen = 0
+        out.append({'name': name, 'role': role, 'total': total, 'unseen': unseen})
+    out.sort(key=lambda f: (ROLE_ORDER.index(f['role']) if f['role'] in ROLE_ORDER else 99, f['name'].lower()))
+    sess.roles = roles
+    return out
+
+
+def role_folder(c, sess, role):
+    if role not in sess.roles:
+        list_folders(c, sess)
+    return sess.roles.get(role, ROLES[role])
+
+
+# ---------- список писем ----------
+def criteria_for(flt, q, deep=False):
+    cr = []
+    if flt == 'unread':
+        cr.append('UNSEEN')
+    elif flt == 'flagged':
+        cr.append('FLAGGED')
+    q = (q or '').strip()
+    if q:
+        if deep:      # поиск по тексту писем - медленный на больших ящиках, только по явной просьбе
+            cr += ['OR', 'FROM', q, 'OR', 'SUBJECT', q, 'OR', 'TO', q, 'BODY', q]
+        else:
+            cr += ['OR', 'FROM', q, 'OR', 'SUBJECT', q, 'OR', 'TO', q, 'CC', q]
+    return cr or ['ALL']
+
+
+def sorted_uids(c, sess, folder, flt, q, deep=False):
+    key = (folder, flt, q, deep)
+    hit = sess.cache.get(key)
+    if hit and time.time() - hit[0] < 20:
+        return hit[1]
+    cr = criteria_for(flt, q, deep)
+    try:
+        uids = c.sort(['REVERSE ARRIVAL'], cr, 'UTF-8')
+    except Exception:
+        uids = sorted(c.search(cr, 'UTF-8'), reverse=True)
+    if len(sess.cache) > 30:
+        sess.cache.clear()
+    sess.cache[key] = (time.time(), uids)
+    return uids
+
+
+def fetch_rows(c, sess, uids):
+    if not uids:
+        return {}
+    items = ['FLAGS', 'INTERNALDATE', 'RFC822.SIZE', 'ENVELOPE', 'BODYSTRUCTURE']
+    if sess.preview:
+        try:
+            return c.fetch(uids, items + ['PREVIEW'])
+        except Exception:
+            sess.preview = False
+            raise
+    return c.fetch(uids, items)
+
+
+def row(uid, d):
+    e = d.get(b'ENVELOPE')
+    pv = d.get(b'PREVIEW') or b''
+    if isinstance(pv, (tuple, list)):
+        pv = pv[-1] if pv else b''
+    if isinstance(pv, bytes):
+        pv = pv.decode('utf-8', 'replace')
+    idt = d.get(b'INTERNALDATE')
+    return {'uid': uid, 'subject': dh(e.subject) if e else '', 'from': env_addrs(e.from_) if e else [],
+            'to': env_addrs(e.to) if e else [], 'ts': int(idt.timestamp()) if idt else 0,
+            'size': d.get(b'RFC822.SIZE', 0), 'attach': has_attach(d.get(b'BODYSTRUCTURE')),
+            'preview': re.sub(r'\s+', ' ', pv or '')[:160], **flags_of(d.get(b'FLAGS'))}
+
+
+def list_messages(c, sess, folder, flt, q, offset, limit, deep=False):
+    c.select_folder(folder, readonly=True)
+    only_att = flt == 'attach'
+    uids = sorted_uids(c, sess, folder, '' if only_att else flt, q, deep)
+    items, pos = [], offset
+    scanned = 0
+    while pos < len(uids) and len(items) < limit and scanned < 800:
+        chunk = uids[pos:pos + (limit if not only_att else 100)]
+        try:
+            data = fetch_rows(c, sess, chunk)
+        except Exception:
+            data = fetch_rows(c, sess, chunk)      # второй заход - уже без предпросмотра
+        for u in chunk:
+            pos += 1
+            scanned += 1
+            if u not in data:
+                continue
+            r = row(u, data[u])
+            if only_att and not r['attach']:
+                continue
+            items.append(r)
+            if len(items) >= limit:
+                break
+    return {'items': items, 'next': pos if pos < len(uids) else None, 'total': len(uids)}
+
+
+# ---------- чтение письма ----------
+TAGS = set(nh3.ALLOWED_TAGS) | {'style', 'font', 'center', 'u', 's', 'strike', 'section', 'header', 'footer', 'main',
+                                'article', 'aside', 'nav', 'figure', 'figcaption', 'address', 'big', 'small', 'label'}
+GEN = {'style', 'class', 'id', 'align', 'valign', 'width', 'height', 'bgcolor', 'color', 'border', 'cellpadding',
+       'cellspacing', 'dir', 'lang', 'title'}
+ATTRS = {'*': GEN, 'a': {'href', 'name'}, 'img': {'src', 'alt'}, 'td': {'colspan', 'rowspan', 'nowrap'},
+         'th': {'colspan', 'rowspan', 'nowrap'}, 'font': {'face', 'size'}, 'table': {'summary'},
+         'ol': {'start', 'type'}, 'ul': {'type'}, 'li': {'value'}}
+SAFE_INLINE = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+
+
+def clean_html(src, cids, allow_images):
+    out = nh3.clean(src, tags=TAGS, attributes=ATTRS, clean_content_tags={'script', 'title', 'noscript', 'iframe', 'object', 'embed', 'svg', 'math', 'template'},
+                    url_schemes={'http', 'https', 'mailto', 'tel', 'cid'}, link_rel='noopener noreferrer nofollow',
+                    strip_comments=True)
+    out = re.sub(r'@import[^;]*;?', '', out, flags=re.I)
+    out = re.sub(r'(expression|behavior|-moz-binding)\s*[:(]', 'x-off(', out, flags=re.I)
+
+    def cid(m):
+        data = cids.get(m.group(2).strip('<>').lower())
+        return f'{m.group(1)} src="{data}"' if data else f'{m.group(1)} alt=""'
+    out = re.sub(r'(<img\b[^>]*?)\ssrc="cid:([^"]*)"', cid, out, flags=re.I)
+    has_ext = bool(re.search(r'<img\b[^>]*?\ssrc="https?:', out, flags=re.I)) or bool(
+        re.search(r'url\s*\(\s*[\'"]?\s*(https?:|//)', out, flags=re.I))
+    if not allow_images:
+        out = re.sub(r'(<img\b[^>]*?)\ssrc="(https?:[^"]*)"', r'\1 data-off="1"', out, flags=re.I)
+        out = re.sub(r'url\s*\([^)]*\)', 'none', out, flags=re.I)
+    return out, has_ext
+
+
+def body_text(part):
+    try:
+        return part.get_content()
+    except Exception:
+        try:
+            return (part.get_payload(decode=True) or b'').decode('utf-8', 'replace')
+        except Exception:
+            return ''
+
+
+def parse_message(raw):
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    html_part = text_part = None
+    try:
+        html_part = msg.get_body(preferencelist=('html',))
+        text_part = msg.get_body(preferencelist=('plain',))
+    except Exception:
+        pass
+    parts = []
+    for i, p in enumerate(msg.walk()):
+        if p.is_multipart() or p is html_part or p is text_part:
+            continue
+        ctype = p.get_content_type()
+        if ctype in ('application/pgp-signature',):
+            continue
+        try:
+            payload = p.get_payload(decode=True) or b''
+        except Exception:
+            payload = b''
+        name = p.get_filename()
+        cid = (p.get('Content-ID') or '').strip().strip('<>').lower()
+        disp = (p.get_content_disposition() or '')
+        if not name:
+            if ctype == 'message/rfc822':
+                name = 'Вложенное письмо.eml'
+                try:
+                    payload = p.get_payload(0).as_bytes()
+                except Exception:
+                    pass
+            else:
+                name = 'файл' + (mimetypes.guess_extension(ctype) or '')
+        parts.append({'i': i, 'name': dh(name), 'type': ctype, 'size': len(payload), 'cid': cid, 'disp': disp,
+                      'data': payload})
+    return msg, html_part, text_part, parts
+
+
+def get_raw(c, sess, folder, uid):
+    key = (folder, uid)
+    if key in sess.raw:
+        return sess.raw[key]
+    c.select_folder(folder, readonly=True)
+    d = c.fetch([uid], ['BODY.PEEK[]', 'FLAGS', 'INTERNALDATE'])
+    if uid not in d:
+        raise web.HTTPNotFound()
+    raw = d[uid].get(b'BODY[]') or b''
+    val = (raw, d[uid].get(b'FLAGS'), d[uid].get(b'INTERNALDATE'))
+    if len(sess.raw) >= 4:
+        sess.raw.pop(next(iter(sess.raw)))
+    sess.raw[key] = val
+    return val
+
+
+def read_message(c, sess, folder, uid, allow_images, mark_seen=True):
+    raw, flags, idt = get_raw(c, sess, folder, uid)
+    msg, html_part, text_part, parts = parse_message(raw)
+    html = None
+    has_ext = False
+    used = set()
+    if html_part is not None:
+        src = body_text(html_part)
+        cids = {}
+        budget = 6 * 1024 * 1024
+        for p in parts:
+            if p['cid'] and p['type'] in SAFE_INLINE and ('cid:' + p['cid']) in src.lower() and len(p['data']) < budget:
+                budget -= len(p['data'])
+                cids[p['cid']] = 'data:%s;base64,%s' % (p['type'], base64.b64encode(p['data']).decode())
+                used.add(p['i'])
+        html, has_ext = clean_html(src, cids, allow_images)
+    text = body_text(text_part) if text_part is not None else ''
+    fl = flags_of(flags)
+    if mark_seen and not fl['seen']:
+        try:
+            c.select_folder(folder)
+            c.add_flags([uid], [b'\\Seen'])
+            fl['seen'] = True
+            sess.raw.pop((folder, uid), None)
+            sess.cache.clear()
+        except Exception:
+            pass
+    return {'uid': uid, 'folder': folder, 'subject': dh(msg.get('Subject', '')),
+            'from': hdr_addrs(msg, 'From'), 'to': hdr_addrs(msg, 'To'), 'cc': hdr_addrs(msg, 'Cc'),
+            'bcc': hdr_addrs(msg, 'Bcc'), 'reply_to': hdr_addrs(msg, 'Reply-To'),
+            'ts': int(idt.timestamp()) if idt else 0, 'html': html, 'text': text,
+            'ext_images': has_ext, 'images_shown': bool(allow_images),
+            'message_id': str(msg.get('Message-ID', '') or '').strip(),
+            'references': str(msg.get('References', '') or '').strip(),
+            'attachments': [{k: p[k] for k in ('i', 'name', 'type', 'size')} for p in parts if p['i'] not in used],
+            **fl}
+
+
+# ---------- настройки пользователя ----------
+def prefs_path(user):
+    return DATA / 'prefs' / (hashlib.sha256(user.encode()).hexdigest()[:32] + '.json')
+
+
+def load_prefs(user):
+    try:
+        return json.loads(prefs_path(user).read_text('utf-8'))
+    except Exception:
+        return {}
+
+
+def save_prefs(user, upd):
+    p = load_prefs(user)
+    for k in ('name', 'signature', 'theme', 'images'):
+        if k in upd:
+            v = upd[k]
+            p[k] = bool(v) if k == 'images' else str(v)[:2000 if k == 'signature' else 100]
+    path = prefs_path(user)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(p, ensure_ascii=False), 'utf-8')
+    tmp.replace(path)
+    return p
+
+
+# ---------- обработчики ----------
+routes = web.RouteTableDef()
+
+
+def need(request):
+    s = get_sess(request)
+    if not s:
+        raise web.HTTPUnauthorized(text=json.dumps({'error': 'login'}), content_type='application/json')
+    return s
+
+
+def qfolder(request):
+    f = request.query.get('folder') or 'INBOX'
+    if len(f) > 200 or '\r' in f or '\n' in f:
+        raise web.HTTPBadRequest()
+    return f
+
+
+@routes.get(BASE + '/api/state')
+async def state(request):
+    if not gate_ok(request):
+        return web.json_response({'gate': False})
+    s = get_sess(request)
+    if not s:
+        return web.json_response({'gate': True, 'user': None, 'reg': await reg_open(), 'domain': DOMAIN})
+    return web.json_response({'gate': True, 'user': s.user, 'prefs': load_prefs(s.user)})
+
+
+@routes.post(BASE + '/api/gate')
+async def gate(request):
+    ip = client_ip(request)
+    if blocked(ip, 'gate'):
+        return jerr(429, 'Слишком много попыток. Подождите 15 минут.')
+    body = await request.json()
+    ok = await asyncio.get_running_loop().run_in_executor(None, gate_check, str(body.get('password', ''))[:200])
+    if not ok:
+        fail(ip, 'gate')
+        await asyncio.sleep(0.6)
+        return jerr(403, 'Неверный пароль доступа')
+    r = web.json_response({'ok': True})
+    r.set_cookie('mg', gate_cookie(), max_age=GATE_TTL, path=CPATH, httponly=True, secure=True, samesite='Strict')
+    return r
+
+
+@routes.post(BASE + '/api/login')
+async def login(request):
+    ip = client_ip(request)
+    if blocked(ip, 'login'):
+        return jerr(429, 'Слишком много попыток. Подождите 15 минут.')
+    body = await request.json()
+    user = str(body.get('email', '')).strip().lower()[:120]
+    pw = str(body.get('password', ''))[:200]
+    if '@' not in user:
+        user += '@' + DOMAIN
+    dom = r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?' if ANY_DOMAIN else re.escape(DOMAIN)
+    if not re.fullmatch(r'[a-z0-9][a-z0-9._+-]{0,63}@' + dom, user) or not pw:
+        fail(ip, 'login')
+        return jerr(403, 'Неверный адрес или пароль')
+    s = Sess(user, pw)
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, s.run, lambda c: c.noop())
+    except LoginError:
+        fail(ip, 'login')
+        await asyncio.sleep(0.6)
+        return jerr(403, 'Неверный адрес или пароль')
+    except Exception:
+        return jerr(502, 'Почтовый сервер не отвечает, попробуйте ещё раз')
+    sid = secrets.token_urlsafe(32)
+    SESS[sid] = s
+    r = web.json_response({'ok': True, 'user': user, 'prefs': load_prefs(user)})
+    r.set_cookie('ms', sid, max_age=SESS_IDLE if body.get('remember', True) else None, path=CPATH, httponly=True,
+                 secure=True, samesite='Strict')
+    return r
+
+
+# ---------- регистрация (включается переключателем в админке сайта) ----------
+REG_STATE = [0.0, False]
+REG_BUSY = {'admin', 'administrator', 'info', 'support', 'postmaster', 'abuse', 'root', 'no-reply', 'noreply',
+            'mailer-daemon', 'hostmaster', 'webmaster', 'security', 'billing', 'sales', 'help', 'helpdesk', 'mail',
+            'www', 'ftp', 'glhf', 'gl-hf', 'owner', 'office', 'director', 'bank', 'pay', 'payment', 'service',
+            'system', 'robot', 'bot', 'null', 'test', 'vpn', 'api', 'moderator', 'staff', 'team', 'contact'}
+
+
+async def site_call(method, path, body=None):
+    if not REG_API or not REG_KEY or not crypt:
+        raise RuntimeError('registration is not configured')
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as cs:
+        async with cs.request(method, REG_API + path, json=body, headers={'X-Internal-Key': REG_KEY}) as r:
+            try:
+                data = await r.json()
+            except Exception:
+                data = {}
+            return r.status, data
+
+
+async def reg_open(fresh=False):
+    if not fresh and time.time() - REG_STATE[0] < 15:
+        return REG_STATE[1]
+    try:
+        st, d = await site_call('GET', '/registration')
+        REG_STATE[1] = st == 200 and bool(d.get('open'))
+    except Exception:
+        REG_STATE[1] = False
+    REG_STATE[0] = time.time()
+    return REG_STATE[1]
+
+
+def reg_log():
+    try:
+        lst = json.loads((DATA / 'reg.json').read_text('utf-8'))
+    except Exception:
+        lst = []
+    now = time.time()
+    return [x for x in lst if now - x[0] < 86400]
+
+
+def reg_note(ip):
+    lst = reg_log() + [[time.time(), ip]]
+    tmp = DATA / 'reg.tmp'
+    tmp.write_text(json.dumps(lst), 'utf-8')
+    tmp.replace(DATA / 'reg.json')
+
+
+@routes.post(BASE + '/api/register')
+async def register(request):
+    ip = client_ip(request)
+    if blocked(ip, 'reg'):
+        return jerr(429, 'Слишком много попыток. Подождите 15 минут.')
+    if not await reg_open(fresh=True):
+        return jerr(403, 'Регистрация сейчас закрыта')
+    body = await request.json()
+    local = str(body.get('name', '')).strip().lower()
+    if local.endswith('@' + DOMAIN):
+        local = local[:-len(DOMAIN) - 1]
+    pw = str(body.get('password', ''))
+    if not re.fullmatch(r'[a-z0-9](?:[a-z0-9._-]{1,30}[a-z0-9])', local) or re.search(r'[._-]{2}', local):
+        return jerr(400, 'Имя: от 3 до 32 знаков - латинские буквы, цифры, точка, дефис', field='name')
+    if local in REG_BUSY:
+        return jerr(409, 'Это имя занято, попробуйте другое', field='name')
+    if not 8 <= len(pw) <= 128 or pw != pw.strip() or not pw.isprintable():
+        return jerr(400, 'Пароль: от 8 знаков, без пробелов по краям', field='password')
+    if pw.lower() in (local, local + '@' + DOMAIN) or len(set(pw)) < 4 or pw.isdigit() and len(pw) < 10:
+        return jerr(400, 'Пароль слишком простой', field='password')
+    log = reg_log()
+    if sum(1 for x in log if x[1] == ip) >= REG_PER_IP_DAY or len(log) >= REG_PER_DAY:
+        return jerr(429, 'На сегодня лимит новых ящиков исчерпан. Попробуйте завтра.')
+    fail(ip, 'reg')        # и удачные, и неудачные попытки считаем: не больше 8 за 15 минут
+    loop = asyncio.get_running_loop()
+    hashed = '{SHA512-CRYPT}' + await loop.run_in_executor(None, lambda: crypt.crypt(pw, crypt.mksalt(crypt.METHOD_SHA512)))
+    try:
+        st, d = await site_call('POST', '/register', {'local': local, 'hash': hashed, 'ip': ip})
+    except Exception:
+        return jerr(502, 'Не получилось создать ящик, попробуйте ещё раз')
+    if st == 409:
+        return jerr(409, 'Это имя занято, попробуйте другое', field='name')
+    if st == 403:
+        return jerr(403, 'Регистрация сейчас закрыта')
+    if st != 200 or not d.get('ok'):
+        print('REG fail', st, str(d)[:200], flush=True)
+        return jerr(502, 'Не получилось создать ящик, попробуйте ещё раз')
+    reg_note(ip)
+    user = local + '@' + DOMAIN
+    print('REG ok', user, ip, flush=True)
+    s = Sess(user, pw)
+    for attempt in range(3):          # почтовый сервер подхватывает новый ящик за секунду-другую
+        try:
+            await loop.run_in_executor(None, s.run, lambda c: c.noop())
+            break
+        except Exception:
+            if attempt == 2:
+                return web.json_response({'ok': True, 'user': user, 'login': False})
+            await asyncio.sleep(1.2)
+    name = str(body.get('fullname', '')).strip()[:100]
+    if name:
+        save_prefs(user, {'name': name})
+    sid = secrets.token_urlsafe(32)
+    SESS[sid] = s
+    r = web.json_response({'ok': True, 'user': user, 'login': True})
+    r.set_cookie('ms', sid, max_age=SESS_IDLE, path=CPATH, httponly=True, secure=True, samesite='Strict')
+    return r
+
+
+@routes.post(BASE + '/api/logout')
+async def logout(request):
+    s = SESS.pop(request.cookies.get('ms', ''), None)
+    if s:
+        s.close()
+    r = web.json_response({'ok': True})
+    r.del_cookie('ms', path=CPATH)
+    return r
+
+
+@routes.get(BASE + '/api/folders')
+async def folders(request):
+    s = need(request)
+    return web.json_response({'folders': await io(s, lambda c: list_folders(c, s))})
+
+
+@routes.get(BASE + '/api/messages')
+async def messages(request):
+    s = need(request)
+    folder = qfolder(request)
+    flt = request.query.get('filter', '')
+    q = request.query.get('q', '')[:100]
+    offset = max(0, int(request.query.get('offset', '0') or 0))
+    limit = min(100, max(1, int(request.query.get('limit', '40') or 40)))
+    if request.query.get('fresh'):
+        s.cache.clear()
+    deep = request.query.get('deep') == '1'
+    return web.json_response(await io(s, lambda c: list_messages(c, s, folder, flt, q, offset, limit, deep)))
+
+
+@routes.get(BASE + '/api/message')
+async def message(request):
+    s = need(request)
+    folder = qfolder(request)
+    uid = int(request.query['uid'])
+    img = request.query.get('images') == '1' or bool(load_prefs(s.user).get('images'))
+    return web.json_response(await io(s, lambda c: read_message(c, s, folder, uid, img)))
+
+
+@routes.get(BASE + '/api/att')
+async def att(request):
+    s = need(request)
+    folder = qfolder(request)
+    uid, idx = int(request.query['uid']), int(request.query['i'])
+
+    def f(c):
+        raw, _, _ = get_raw(c, s, folder, uid)
+        return next((p for p in parse_message(raw)[3] if p['i'] == idx), None)
+    p = await io(s, f)
+    if not p:
+        raise web.HTTPNotFound()
+    inline = request.query.get('inline') == '1' and p['type'] in SAFE_INLINE | {'application/pdf'}
+    name = re.sub(r'[\r\n"\\/]', '_', p['name'])[:180] or 'file'
+    return web.Response(body=p['data'], headers={
+        'Content-Type': p['type'] if inline else 'application/octet-stream',
+        'Content-Disposition': "%s; filename*=UTF-8''%s" % ('inline' if inline else 'attachment', quote(name)),
+        'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'",
+        'Cache-Control': 'private, max-age=300'})
+
+
+def uids_of(body):
+    u = body.get('uids') or []
+    if not isinstance(u, list) or not u or len(u) > 2000:
+        raise web.HTTPBadRequest()
+    return [int(x) for x in u]
+
+
+def do_move(c, folder, uids, dest):
+    c.select_folder(folder)
+    try:
+        c.move(uids, dest)
+    except Exception:
+        c.copy(uids, dest)
+        c.add_flags(uids, [b'\\Deleted'])
+        try:
+            c.uid_expunge(uids)
+        except Exception:
+            c.expunge()
+
+
+@routes.post(BASE + '/api/flags')
+async def flags(request):
+    s = need(request)
+    b = await request.json()
+    uids = uids_of(b)
+    flag = {'seen': b'\\Seen', 'flagged': b'\\Flagged'}.get(b.get('flag'))
+    if not flag:
+        raise web.HTTPBadRequest()
+
+    def f(c):
+        c.select_folder(str(b.get('folder') or 'INBOX'))
+        (c.add_flags if b.get('on') else c.remove_flags)(uids, [flag])
+        s.cache.clear()
+        s.raw.clear()
+    await io(s, f)
+    return web.json_response({'ok': True})
+
+
+@routes.post(BASE + '/api/move')
+async def move(request):
+    s = need(request)
+    b = await request.json()
+    uids = uids_of(b)
+    folder = str(b.get('folder') or 'INBOX')
+
+    def f(c):
+        role = b.get('role')
+        dest = role_folder(c, s, role) if role in ROLES else str(b.get('to') or '')
+        if not dest or dest == folder:
+            raise web.HTTPBadRequest()
+        do_move(c, folder, uids, dest)
+        s.cache.clear()
+        s.raw.clear()
+    await io(s, f)
+    return web.json_response({'ok': True})
+
+
+@routes.post(BASE + '/api/delete')
+async def delete(request):
+    s = need(request)
+    b = await request.json()
+    uids = uids_of(b)
+    folder = str(b.get('folder') or 'INBOX')
+
+    def f(c):
+        trash = role_folder(c, s, 'trash')
+        if folder in (trash, role_folder(c, s, 'junk'), role_folder(c, s, 'drafts')) or b.get('forever'):
+            c.select_folder(folder)
+            c.add_flags(uids, [b'\\Deleted'])
+            try:
+                c.uid_expunge(uids)
+            except Exception:
+                c.expunge()
+        else:
+            do_move(c, folder, uids, trash)
+        s.cache.clear()
+        s.raw.clear()
+    await io(s, f)
+    return web.json_response({'ok': True})
+
+
+@routes.post(BASE + '/api/prefs')
+async def prefs(request):
+    s = need(request)
+    return web.json_response({'prefs': save_prefs(s.user, await request.json())})
+
+
+# ---------- отправка и черновики ----------
+def split_addrs(v):
+    out = []
+    for n, a in getaddresses([v or '']):
+        a = a.strip()
+        if a and re.fullmatch(r'[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+', a):
+            out.append((n, a))
+        elif a:
+            raise ValueError(a)
+    return out
+
+
+def build(sess, f, files, fwd_parts):
+    pr = load_prefs(sess.user)
+    m = EmailMessage(policy=policy.SMTP)
+    m['From'] = formataddr((pr.get('name', ''), sess.user))
+    rcpt = []
+    for h in ('To', 'Cc', 'Bcc'):
+        lst = split_addrs(f.get(h.lower(), ''))
+        if lst:
+            m[h] = ', '.join(formataddr(x) for x in lst)
+            rcpt += [a for _, a in lst]
+    m['Subject'] = (f.get('subject') or '').replace('\r', ' ').replace('\n', ' ')[:500]
+    m['Date'] = formatdate(localtime=True)
+    m['Message-ID'] = make_msgid(domain=DOMAIN)
+    for h, k in (('In-Reply-To', 'in_reply_to'), ('References', 'references')):
+        v = re.sub(r'[\r\n]+', ' ', f.get(k) or '').strip()
+        if v:
+            m[h] = v[:3000]
+    m.set_content(f.get('text') or '', subtype='plain', charset='utf-8')
+    for name, ctype, data in list(files) + list(fwd_parts):
+        mt, st = (ctype or 'application/octet-stream').split('/', 1) if '/' in (ctype or '') else ('application', 'octet-stream')
+        if mt in ('text', 'message', 'multipart'):
+            mt, st = 'application', 'octet-stream'
+        m.add_attachment(data, maintype=mt, subtype=st, filename=name)
+    return m, rcpt
+
+
+async def read_form(request):
+    f, files, size = {}, [], 0
+    reader = await request.multipart()
+    async for part in reader:
+        if part.filename:
+            data = await part.read(decode=False)
+            size += len(data)
+            if size > MAX_SEND:
+                raise web.HTTPRequestEntityTooLarge(max_size=MAX_SEND, actual_size=size)
+            files.append((part.filename[:200], part.headers.get('Content-Type', ''), bytes(data)))
+        else:
+            f[part.name] = (await part.read(decode=True)).decode('utf-8', 'replace')
+    return f, files
+
+
+def fwd_from(c, sess, f):
+    if not f.get('fwd_uid') or not f.get('fwd_parts'):
+        return []
+    raw, _, _ = get_raw(c, sess, f.get('fwd_folder') or 'INBOX', int(f['fwd_uid']))
+    want = {int(x) for x in f['fwd_parts'].split(',') if x.strip().isdigit()}
+    return [(p['name'], p['type'], p['data']) for p in parse_message(raw)[3] if p['i'] in want]
+
+
+def drop_draft(c, sess, f):
+    if f.get('draft_uid'):
+        try:
+            c.select_folder(role_folder(c, sess, 'drafts'))
+            c.add_flags([int(f['draft_uid'])], [b'\\Deleted'])
+            try:
+                c.uid_expunge([int(f['draft_uid'])])
+            except Exception:
+                c.expunge()
+        except Exception:
+            pass
+
+
+@routes.post(BASE + '/api/send')
+async def send(request):
+    s = need(request)
+    f, files = await read_form(request)
+
+    def go(c):
+        try:
+            m, rcpt = build(s, f, files, fwd_from(c, s, f))
+        except ValueError as e:
+            return {'error': 'Не похоже на адрес: %s' % e}
+        if not rcpt:
+            return {'error': 'Укажите, кому отправить письмо'}
+        raw = m.as_bytes()
+        if len(raw) > 24 * 1024 * 1024:
+            return {'error': 'Письмо с файлами больше 18 МБ - уменьшите вложения'}
+        try:
+            smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=60, context=TLS) if SMTP_TLS == 'ssl' \
+                else smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=60)
+            with smtp as sm:
+                if SMTP_TLS == 'starttls':
+                    sm.starttls(context=TLS)
+                sm.login(s.user, s.pw)
+                refused = sm.send_message(m, from_addr=s.user, to_addrs=rcpt)
+        except smtplib.SMTPRecipientsRefused as e:
+            return {'error': 'Сервер не принял адреса: ' + ', '.join(e.recipients)}
+        except smtplib.SMTPException as e:
+            return {'error': 'Не удалось отправить: ' + str(e)[:200]}
+        del m['Bcc']
+        warn = None
+        try:
+            c.append(role_folder(c, s, 'sent'), m.as_bytes(), flags=[b'\\Seen'])
+        except Exception:
+            warn = 'Письмо ушло, но копию в «Отправленные» положить не удалось'
+        if f.get('reply_uid'):
+            try:
+                c.select_folder(f.get('reply_folder') or 'INBOX')
+                c.add_flags([int(f['reply_uid'])], [b'\\Answered'])
+            except Exception:
+                pass
+        drop_draft(c, s, f)
+        s.cache.clear()
+        return {'ok': True, 'warn': warn, 'refused': list(refused or {})}
+    res = await io(s, go)
+    return web.json_response(res, status=400 if res.get('error') else 200)
+
+
+@routes.post(BASE + '/api/draft')
+async def draft(request):
+    s = need(request)
+    f, files = await read_form(request)
+
+    def go(c):
+        try:
+            m, _ = build(s, f, files, fwd_from(c, s, f))
+        except ValueError:
+            f2 = dict(f, to='', cc='', bcc='')
+            m, _ = build(s, f2, files, [])
+        folder = role_folder(c, s, 'drafts')
+        raw = m.as_bytes()
+        res = c.append(folder, raw, flags=[b'\\Seen', b'\\Draft'])
+        uid = None
+        mm = re.search(rb'APPENDUID \d+ (\d+)', res if isinstance(res, bytes) else str(res).encode())
+        if mm:
+            uid = int(mm.group(1))
+        drop_draft(c, s, f)
+        s.cache.clear()
+        s.raw.clear()
+        atts = [{k: p[k] for k in ('i', 'name', 'type', 'size')} for p in parse_message(raw)[3]]
+        return {'ok': True, 'uid': uid, 'folder': folder, 'attachments': atts}
+    return web.json_response(await io(s, go))
+
+
+# ---------- страница и статика ----------
+CSP = ("default-src 'self'; img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline'; font-src 'self'; "
+       "script-src 'self'; frame-src 'self' about:; object-src 'none'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'")
+
+
+async def index(request):
+    import html
+    page = (STATIC / 'index.html').read_text('utf-8').replace('{{V}}', VERSION) \
+        .replace('{{BRAND}}', html.escape(BRAND, quote=True)).replace('{{DOMAIN}}', html.escape(DOMAIN, quote=True))
+    return web.Response(text=page, content_type='text/html', headers={
+        'Cache-Control': 'no-store', 'Content-Security-Policy': CSP, 'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+        'X-Robots-Tag': 'noindex, nofollow'})
+
+
+async def redirect(request):
+    raise web.HTTPFound(BASE + '/')
+
+
+@web.middleware
+async def guard(request, handler):
+    p = request.path
+    if p.startswith(BASE + '/api/'):
+        if request.method == 'POST':
+            origin = request.headers.get('Origin')
+            if request.headers.get('X-Requested-With') != 'glhf-mail' or (
+                    origin and origin.split('://', 1)[-1] != request.host):
+                return jerr(403, 'Запрос отклонён')
+        if p not in (BASE + '/api/gate', BASE + '/api/state') and not gate_ok(request):
+            return jerr(401, 'gate')
+    try:
+        resp = await handler(request)
+    except web.HTTPException:
+        raise
+    except LoginError:
+        return jerr(401, 'login')
+    except Exception as e:
+        print('ERR', p, type(e).__name__, str(e)[:300], flush=True)
+        return jerr(500, 'Что-то пошло не так. Попробуйте ещё раз.')
+    if p.startswith(BASE + '/api/'):
+        resp.headers.setdefault('Cache-Control', 'no-store')
+    return resp
+
+
+async def sweeper(app):
+    async def loop():
+        while True:
+            await asyncio.sleep(600)
+            now = time.time()
+            for sid, s in list(SESS.items()):
+                if now - s.last > SESS_IDLE:
+                    s.close()
+                    SESS.pop(sid, None)
+                elif now - s.last > 900 and s.lock.acquire(blocking=False):
+                    try:
+                        s.close()          # простаивающее соединение с почтовым сервером закрываем
+                    finally:
+                        s.lock.release()
+    t = asyncio.create_task(loop())
+    yield
+    t.cancel()
+
+
+def make_app():
+    app = web.Application(middlewares=[guard], client_max_size=26 * 1024 * 1024)
+    app.add_routes(routes)
+    if BASE:
+        app.router.add_get(BASE, redirect)
+    app.router.add_get(BASE + '/', index)
+    app.router.add_static(BASE + '/s/', STATIC, append_version=False)
+    app.cleanup_ctx.append(sweeper)
+    return app
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == 'hash':
+        print(gate_hash(sys.argv[2]))
+        sys.exit(0)
+    if len(SECRET) < 16 or not DOMAIN:
+        sys.exit('Задайте MAILUI_SECRET (случайная строка от 16 знаков) и MAILUI_DOMAIN (домен ящиков)')
+    web.run_app(make_app(), host=LISTEN, port=PORT, access_log=None)

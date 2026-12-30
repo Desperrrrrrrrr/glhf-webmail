@@ -1,0 +1,21 @@
+[Unit]
+Description=glhf-mail: web interface over IMAP/SMTP
+After=network.target dovecot.service
+
+[Service]
+User=glhfmail
+Group=glhfmail
+EnvironmentFile=/etc/glhf-mail/mailui.env
+WorkingDirectory=/opt/glhf-mail
+ExecStart=/opt/glhf-mail/venv/bin/python /opt/glhf-mail/app.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/glhf-mail
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target
